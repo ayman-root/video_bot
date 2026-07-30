@@ -7,11 +7,10 @@ from flask import Flask
 from threading import Thread
 
 app_flask = Flask(__name__)
+
 @app_flask.route('/')
 def home():
     return "Bot is running 24/7!"
-def run_flask():
-    app_flask.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))
 
 TELEGRAM_BOT_TOKEN = '8894741327:AAFBE1BQcBP26r0jwC2KzCx3lRKesXDTAhQ'
 
@@ -37,12 +36,11 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ydl_opts = {
         'outtmpl': 'video.%(ext)s',
         'format': 'best[ext=mp4]/best',
-        'merge_output_format': 'mp4',
         'extractor_args': {'youtube': {'player_client': ['android']}},
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
-        'socket_timeout': 30, # لو الفيديو علق 30 ثانية، البوت يبعت رسالة خطأ بدل ما يعلق خالص
+        'socket_timeout': 15,
     }
 
     try:
@@ -51,12 +49,13 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 info = ydl.extract_info(link, download=True)
                 return ydl.prepare_filename(info)
 
-        filepath = await asyncio.to_thread(download_video, url)
+        filepath = await asyncio.wait_for(asyncio.to_thread(download_video, url), timeout=120.0)
 
         file_size = os.path.getsize(filepath) / (1024 * 1024)
         if file_size > 50:
             await update.message.reply_text("عذراً، حجم الفيديو أكبر من 50 ميجابايت وحدود تيليجرام تمنع إرساله.")
-            os.remove(filepath)
+            if os.path.exists(filepath):
+                os.remove(filepath)
             return
 
         caption, reply_markup = get_caption_and_buttons()
@@ -68,22 +67,26 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=reply_markup
             )
 
-        os.remove(filepath)
+        if os.path.exists(filepath):
+            os.remove(filepath)
 
+    except asyncio.TimeoutError:
+        await update.message.reply_text("استغرق التحميل وقتاً طويلاً جداً. حاول بفيديو أقصر.")
     except Exception as e:
-        # لو حصل خطأ أو تعليق، البوت هيرد عليك بدل ما يفضل ساكت
-        await update.message.reply_text("حدث خطأ أثناء التحميل أو انتهى الوقت. تأكد من صحة الرابط أو جرب مرة أخرى.")
+        await update.message.reply_text("حدث خطأ أثناء التحميل. تأكد من صحة الرابط.")
 
-def main():
-    Thread(target=run_flask).start()
-    
+def run_bot():
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
-    # تنظيف الرسائل المعلقة القديمة
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
-    print("البوت بيشتغل...")
-    # drop_pending_updates بتمسح أي رسائل معلقة للبوت عشان يبدأ من جديد
+    print("البوت بيشتغل في الخلفية...")
     app.run_polling(drop_pending_updates=True)
 
 if __name__ == '__main__':
-    main()
+    # تشغيل البوت في مسار خلفي بصمت
+    bot_thread = Thread(target=run_bot, daemon=True)
+    bot_thread.start()
+    
+    # تشغيل Flask في المسار الأساسي ليبقى السيرفر أخضر أمام Render
+    port = int(os.environ.get('PORT', 5000))
+    app_flask.run(host='0.0.0.0', port=port)
