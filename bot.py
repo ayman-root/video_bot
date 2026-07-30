@@ -23,7 +23,7 @@ def get_caption_and_buttons():
     return caption, InlineKeyboardMarkup(keyboard)
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("أهلاً! ابعتلي رابط الفيديو وهحملهولك.")
+    await update.message.reply_text("أهلاً! ابعتلي رابط الفيديو وهحملهولك. لو البوت نايم هياخد حوالي دقيقة عشان يفوق.")
 
 async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     url = update.message.text
@@ -33,14 +33,16 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text("⏳ جاري تحميل الفيديو...")
 
+    # تعديل لخفيف الضغط على الرام
     ydl_opts = {
         'outtmpl': 'video.%(ext)s',
         'format': 'best[ext=mp4]/best',
-        'extractor_args': {'youtube': {'player_client': ['android']}},
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
-        'socket_timeout': 15,
+        'socket_timeout': 30,
+        # منع التحميل على شكل أجزاء لتوفير الرام
+        'http_chunk_size': 10485760,
     }
 
     try:
@@ -49,7 +51,7 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 info = ydl.extract_info(link, download=True)
                 return ydl.prepare_filename(info)
 
-        filepath = await asyncio.wait_for(asyncio.to_thread(download_video, url), timeout=120.0)
+        filepath = await asyncio.wait_for(asyncio.to_thread(download_video, url), timeout=180.0)
 
         file_size = os.path.getsize(filepath) / (1024 * 1024)
         if file_size > 50:
@@ -83,10 +85,8 @@ def run_bot():
     app.run_polling(drop_pending_updates=True)
 
 if __name__ == '__main__':
-    # تشغيل البوت في مسار خلفي بصمت
     bot_thread = Thread(target=run_bot, daemon=True)
     bot_thread.start()
     
-    # تشغيل Flask في المسار الأساسي ليبقى السيرفر أخضر أمام Render
     port = int(os.environ.get('PORT', 5000))
     app_flask.run(host='0.0.0.0', port=port)
