@@ -1,5 +1,5 @@
 """تخزين المستخدمين والإحصائيات: Postgres لو DATABASE_URL موجود، وإلا ملف مؤقت.
-بيتخزن رقم المستخدم وعدد عملياته بس، من غير أسماء ولا روابط."""
+بيتخزن رقم المستخدم واسمه ويوزره وعدد عملياته بس، من غير روابط ولا ملفات ولا رسايل."""
 import os
 import sqlite3
 import tempfile
@@ -9,7 +9,8 @@ from zoneinfo import ZoneInfo
 
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS users (id BIGINT PRIMARY KEY, joined TEXT NOT NULL, last_day TEXT NOT NULL,"
-    " used INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, state INTEGER NOT NULL DEFAULT 0)",
+    " used INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, state INTEGER NOT NULL DEFAULT 0,"
+    " name TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
 )
 ON, MUTED, BLOCKED = 0, 1, 2
@@ -54,12 +55,15 @@ class Store:
                     if attempt == 2:
                         raise
 
-    def seen(self, uid):
+    def seen(self, uid, name='', username=''):
         day = today()
-        self.run("INSERT INTO users (id, joined, last_day) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET"
+        self.run("INSERT INTO users (id, joined, last_day, name, username) VALUES (?, ?, ?, ?, ?)"
+                 " ON CONFLICT (id) DO UPDATE SET"
+                 " name = CASE WHEN excluded.name = '' THEN users.name ELSE excluded.name END,"
+                 " username = CASE WHEN excluded.name = '' THEN users.username ELSE excluded.username END,"
                  " used = CASE WHEN users.last_day = excluded.last_day THEN users.used ELSE 0 END,"
                  " last_day = excluded.last_day,"
-                 " state = CASE WHEN users.state = 2 THEN 0 ELSE users.state END", uid, day, day)
+                 " state = CASE WHEN users.state = 2 THEN 0 ELSE users.state END", uid, day, day, name, username)
 
     def used_today(self, uid):
         rows = self.run("SELECT used FROM users WHERE id = ? AND last_day = ?", uid, today())
@@ -78,6 +82,18 @@ class Store:
 
     def audience(self):
         return [r[0] for r in self.run("SELECT id FROM users WHERE state = 0 ORDER BY id")]
+
+    def people(self, start, count):
+        return self.run("SELECT id, name, username FROM users ORDER BY last_day DESC, joined DESC, id"
+                        " LIMIT ? OFFSET ?", count, start)
+
+    def person(self, who):
+        """بالرقم أو باليوزر."""
+        fields = "SELECT id, name, username, joined, last_day, total, state FROM users WHERE "
+        who = str(who).strip()
+        rows = self.run(fields + "id = ?", int(who)) if who.isdecimal() and len(who) < 18 else \
+            self.run(fields + "username <> '' AND LOWER(username) = ?", who.lstrip('@').lower())
+        return dict(zip(('id', 'name', 'username', 'joined', 'last_day', 'total', 'state'), rows[0])) if rows else None
 
     def stats(self):
         day = today()

@@ -23,15 +23,16 @@ from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, Inl
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes, Defaults,
-                          MessageHandler, filters)
+                          MessageHandler, TypeHandler, filters)
 
 import docs
 import media
 import texts as T
-from store import BLOCKED, MUTED, ON, Store
+from store import BLOCKED, MUTED, ON, Store, today
 
 TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '').strip()
-OWNER = int(os.environ.get('OWNER_ID', '').strip() or 0)
+# لو الرقم اتكتب غلط، البوت يشتغل عادي ولوحة التحكم بس تتقفل
+OWNER = int(''.join(c for c in os.environ.get('OWNER_ID', '') if c.isdecimal()) or 0)
 MAX_LINKS, MAX_PAGES = 5, 30
 TOOL_BYTES = 20_000_000       # تليجرام بيسمح للبوت يقرا ملفات لحد 20 ميجا
 JOB_TIMEOUT = 840
@@ -217,7 +218,17 @@ async def on_text(update: Update, context: Context):
     text = message.text or message.caption or ''
     wait = context.user_data.get('wait') if private else None
     if wait and wait[0] == 'send' and uid == OWNER:
-        await ask_broadcast(message, context)
+        await confirm_send(message, context, wait[1])
+        return
+    if wait and wait[0] == 'who' and uid == OWNER:
+        person = await db(store.person, text)
+        if not person or person['id'] == OWNER:
+            await message.reply_text(T.ONE_MISSING, reply_markup=keyboard([(T.B_FROM_LIST, 'o:users:0')], [(T.B_BACK, 'o:home')]))
+        elif person['state'] != ON:
+            await message.reply_text(T.ONE_OFF)
+        else:
+            context.user_data['wait'] = ('send', person['id'])
+            await message.reply_text(T.SEND_ASK.format(target=label(person)), reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
         return
     if wait and wait[0] == 'qr':
         context.user_data.pop('wait')
@@ -286,7 +297,7 @@ async def on_media(update: Update, context: Context):
     message = update.message
     wait = context.user_data.get('wait')
     if wait and wait[0] == 'send' and update.effective_user.id == OWNER:
-        await ask_broadcast(message, context)
+        await confirm_send(message, context, wait[1])
         return
     reply = {'reply_parameters': ReplyParameters(message.message_id, allow_sending_without_reply=True)}
     if photo_of(message):
@@ -731,29 +742,84 @@ async def on_old(update: Update, context: Context):
 
 
 # ---------- لوحة المالك ----------
+PAGE = 8
+known = {}      # آخر بيانات اتسجلت لكل مستخدم، عشان ما نكتبش في القاعدة مع كل ضغطة
+
+
+async def track(update: Update, context: Context):
+    user, chat = update.effective_user, update.effective_chat
+    if not user or user.is_bot or not chat or chat.type != 'private':
+        return
+    data = (today(), user.full_name[:80], user.username or '')
+    if known.get(user.id) != data and await db(store.seen, user.id, *data[1:], default=False) is not False:
+        if len(known) > 20000:
+            known.clear()
+        known[user.id] = data
+
+
+def label(person):
+    return html.escape(person['name'] or (f"@{person['username']}" if person['username'] else str(person['id'])))
+
+
 async def admin_screen():
     numbers = await db(store.stats, default=dict.fromkeys(('users', 'new', 'active', 'today', 'total'), 0))
     force = await db(store.get, 'force', default='') == '1'
     return T.ADMIN.format(warning='' if store.permanent else T.ADMIN_NO_DB, **numbers), keyboard(
-        [(T.B_SEND_ALL, 'o:send'), (T.B_REFRESH, 'o:home')],
+        [(T.B_USERS.format(count=numbers['users']), 'o:users:0')],
+        [(T.B_SEND, 'o:send'), (T.B_REFRESH, 'o:home')],
         [(T.B_FORCE_ON if force else T.B_FORCE_OFF, 'o:force')])
+
+
+async def users_screen(page):
+    count = (await db(store.stats, default={'users': 0}))['users']
+    page = max(0, min(page, (count - 1) // PAGE))
+    rows = [[((name or (f'@{username}' if username else str(uid)))[:40], f'o:user:{uid}')]
+            for uid, name, username in await db(store.people, page * PAGE, PAGE, default=[])]
+    turn = [(T.B_PREV, f'o:users:{page - 1}')] if page else []
+    if (page + 1) * PAGE < count:
+        turn.append((T.B_NEXT, f'o:users:{page + 1}'))
+    return T.USERS.format(count=count) if count else T.USERS_NONE, keyboard(*rows, turn, [(T.B_BACK, 'o:home')])
+
+
+async def user_screen(uid):
+    person = await db(store.person, uid)
+    if not person:
+        return T.ONE_MISSING, keyboard([(T.B_BACK, 'o:users:0')])
+    text = T.USER_CARD.format(**{
+        **person, 'name': html.escape(person['name'] or T.NO_NAME), 'state': T.USER_STATES[person['state']],
+        'username': f"@{html.escape(person['username'])}" if person['username'] else T.NO_USERNAME})
+    can = person['state'] == ON and person['id'] != OWNER
+    return text, keyboard([(T.B_MESSAGE_USER, f'o:one:{uid}')] if can else [], [(T.B_BACK, 'o:users:0')])
 
 
 async def admin(update: Update, context: Context):
     if OWNER and update.effective_user.id == OWNER:
+        context.user_data.pop('wait', None)
         text, markup = await admin_screen()
         await update.message.reply_text(text, reply_markup=markup)
 
 
-async def ask_broadcast(message, context):
+async def receivers():
+    return [p for p in await db(store.audience, default=[]) if p != OWNER]
+
+
+async def confirm_send(message, context, target):
+    """target: رقم مستخدم واحد، أو None للكل."""
     context.user_data.pop('wait', None)
-    people = await db(store.audience, default=[])
-    count = len([p for p in people if p != OWNER])
-    if not count:
-        await message.reply_text(T.SEND_NOBODY)
-        return
-    context.user_data['send'] = message.message_id
-    await message.reply_text(T.SEND_CONFIRM.format(count=count), reply_markup=keyboard(
+    if target is None:
+        people = await receivers()
+        if not people:
+            await message.reply_text(T.SEND_NOBODY)
+            return
+        name = T.TARGET_ALL.format(count=len(people))
+    else:
+        person = await db(store.person, target)
+        if not person or person['state'] != ON:
+            await message.reply_text(T.ONE_OFF)
+            return
+        name = label(person)
+    context.user_data['send'] = (message.message_id, target)
+    await message.reply_text(T.SEND_CONFIRM.format(target=name), reply_markup=keyboard(
         [(T.B_SEND_NOW, f'o:go:{message.message_id}'), (T.B_CANCEL, 'go:cancel')]))
 
 
@@ -762,41 +828,61 @@ async def on_admin(update: Update, context: Context):
     if not OWNER or query.from_user.id != OWNER:
         await query.answer()
         return
-    page = query.data[2:]
+    page, _, value = query.data[2:].partition(':')
+    message = query.message
     if page == 'force':
-        value = '' if await db(store.get, 'force', default='') == '1' else '1'
-        if value:
+        turn_on = await db(store.get, 'force', default='') != '1'
+        if turn_on:
             try:
                 await context.bot.get_chat_member(T.CHANNEL, context.bot.id)
                 await context.bot.get_chat_member(T.CHANNEL, OWNER)
             except TelegramError:
                 await query.answer(T.FORCE_FAIL, show_alert=True)
                 return
-        await db(store.put, 'force', value)
+        await db(store.put, 'force', '1' if turn_on else '')
     await query.answer()
-    if page.startswith('go:'):
-        message_id = context.user_data.pop('send', None)   # قبل الإرسال، عشان الدوسة التانية ما تبعتش مرتين
-        if str(message_id) != page[3:]:
-            await edit(query.message, T.CANCELLED)
+    if page == 'go':
+        message_id, target = context.user_data.pop('send', (None, None))   # قبل الإرسال، عشان الدوسة التانية ما تبعتش مرتين
+        if str(message_id) != value:
+            await edit(message, T.CANCELLED)
             return
-        await edit(query.message, T.SEND_RUNNING)
-        task = asyncio.create_task(broadcast(context.bot, message_id, query.message))
+        await edit(message, T.SEND_RUNNING)
+        task = asyncio.create_task(broadcast(context.bot, message_id, message, target))
         tasks.add(task)
         task.add_done_callback(tasks.discard)
-    elif page == 'send':
-        context.user_data['wait'] = ('send',)
-        await edit(query.message, T.SEND_ASK, keyboard([(T.B_BACK, 'o:home')]))
+        return
+    context.user_data.pop('wait', None)
+    if page == 'send':
+        await edit(message, T.SEND_WHO, keyboard([(T.B_TO_ALL, 'o:all'), (T.B_TO_ONE, 'o:who')], [(T.B_BACK, 'o:home')]))
+    elif page == 'all':
+        count = len(await receivers())
+        if not count:
+            await edit(message, T.SEND_NOBODY, keyboard([(T.B_BACK, 'o:home')]))
+            return
+        context.user_data['wait'] = ('send', None)
+        await edit(message, T.SEND_ASK.format(target=T.TARGET_ALL.format(count=count)), keyboard([(T.B_BACK, 'o:send')]))
+    elif page == 'who':
+        context.user_data['wait'] = ('who',)
+        await edit(message, T.ONE_ASK, keyboard([(T.B_FROM_LIST, 'o:users:0')], [(T.B_BACK, 'o:send')]))
+    elif page == 'one':
+        person = await db(store.person, value)
+        if not person or person['state'] != ON:
+            await edit(message, T.ONE_OFF, keyboard([(T.B_BACK, 'o:users:0')]))
+            return
+        context.user_data['wait'] = ('send', person['id'])
+        await edit(message, T.SEND_ASK.format(target=label(person)), keyboard([(T.B_BACK, f'o:user:{value}')]))
+    elif page == 'users':
+        await edit(message, *await users_screen(int(value)))
+    elif page == 'user':
+        await edit(message, *await user_screen(int(value)))
     else:
-        context.user_data.pop('wait', None)
-        await edit(query.message, *await admin_screen())
+        await edit(message, *await admin_screen())
 
 
-async def broadcast(bot, message_id, status):
+async def broadcast(bot, message_id, status, target=None):
     sent = gone = failed = 0
     markup = keyboard([(T.B_STOP_NOTIFY, 'go:mute')])
-    for uid in await db(store.audience, default=[]):
-        if uid == OWNER:
-            continue
+    for uid in await receivers() if target is None else [target]:
         for _ in range(3):
             try:
                 await bot.copy_message(uid, OWNER, message_id, reply_markup=markup)
@@ -849,6 +935,7 @@ def build():
     app = (Application.builder().token(TOKEN).concurrent_updates(16).post_init(set_menu)
            .defaults(Defaults(parse_mode=ParseMode.HTML, link_preview_options=LinkPreviewOptions(is_disabled=True)))
            .build())
+    app.add_handler(TypeHandler(Update, track), group=-1)
     new, private = filters.UpdateType.MESSAGE, filters.ChatType.PRIVATE
     for name, handler in (('start', start), ('help', show_help), ('id', show_id), ('qr', qr_command),
                           ('pdf', pdf_command), ('admin', admin)):
