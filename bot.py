@@ -1811,27 +1811,17 @@ async def check_personal(message, bot):
 
 
 async def relay(bot, message):
-    """ينقل الرسالة للمالك جوه البوت. يرجّع True لما توصل فعلًا."""
-    user = message.from_user
-    head = T.PM_NEW.format(name=html.escape(user.full_name), username=f'@{user.username}' if user.username else '', id=user.id)
-    markup = keyboard([(T.B_PM_OPEN, f'https://t.me/{user.username}', BLUE)]) if user.username else None
-    body = html.escape((message.text or message.caption or '')[:3500 if message.text else 700])
-    text = f'{head}\n\n{body}' if body else head
-    if message.text:
-        await bot.send_message(OWNER, text, reply_markup=markup)
-        return True
-    for kind in ('photo', 'animation', 'video', 'voice', 'audio', 'document'):
-        item = getattr(message, kind)
-        if item:
-            file = item[-1] if kind == 'photo' else item
-            await getattr(bot, f'send_{kind}')(OWNER, file.file_id, caption=text, reply_markup=markup)
-            return True
-    for kind in ('sticker', 'video_note'):
-        if getattr(message, kind):
-            await bot.send_message(OWNER, text, reply_markup=markup)
-            await getattr(bot, f'send_{kind}')(OWNER, getattr(message, kind).file_id)
-            return True
-    return False
+    """يحفظ الرسالة في خانة رسائل المستخدمين من غير إشعار. True لما تتحفظ فعلًا، وساعتها بس تتمسح من الشات."""
+    user, kind, file_id = message.from_user, 'text' if message.text else '', ''
+    for name in ('photo', 'animation', 'video', 'voice', 'audio', 'document', 'sticker', 'video_note'):
+        item = getattr(message, name)
+        if item and not kind:
+            kind, file_id = name, (item[-1] if name == 'photo' else item).file_id
+    if not kind:
+        return False
+    await asyncio.to_thread(store.add_mail, secrets.token_hex(6), user.id, user.full_name[:80], user.username or '',
+                            kind, message.text or message.caption or '', file_id)
+    return await save_backup(bot)
 
 
 PAGE = 8
@@ -1848,7 +1838,7 @@ async def track(update: Update, context: Context):
     if not (update.message or query):
         return
     if query and chat.type == 'private' and query.message and query.message.text and not (query.data or '').startswith(
-            ('go:mute', 'go:contact_new', 'o:reply', 'v:del', 'i:paid', 'i:no')):
+            ('go:mute', 'go:contact_new', 'o:reply', 'v:del', 'i:paid', 'i:no', 'o:hide')):
         old = panels.get(user.id)
         panels[user.id] = query.message
         if old and old.message_id != query.message.message_id:
@@ -1880,6 +1870,7 @@ async def can_check(bot):
 
 async def admin_screen(bot):
     numbers = await db(store.stats, default=dict.fromkeys(('users', 'new', 'active', 'today', 'total'), 0))
+    mails, new_mails = await db(store.mail_count, default=(0, 0))
     force = await force_on()
     warning = '' if store.permanent or saved['ready'] else T.ADMIN_NO_DB
     if force and not await can_check(bot):
@@ -1891,12 +1882,76 @@ async def admin_screen(bot):
         warning = T.ADMIN_INVITES.format(good=good, paid=paid, owed=asked + sum(earned(used + new) - earned(used) for used, new in people)) + warning
     return T.ADMIN.format(warning=warning, **numbers), keyboard(
         [(T.B_USERS.format(count=numbers['users']), 'o:count', BLUE)],
+        [((T.B_INBOX_NEW if new_mails else T.B_INBOX).format(count=mails, new=new_mails), 'o:inbox:0', GREEN if new_mails else BLUE)],
         [(T.B_SEND, 'o:send', GREEN), (T.B_REFRESH, 'o:home', BLUE)],
         [(T.B_INV_ON, 'o:invites', GREEN) if await invites_on() else (T.B_INV_OFF, 'o:invites', RED)],
         [(T.B_FORCE_ON, 'o:force', GREEN) if force else (T.B_FORCE_OFF, 'o:force', RED)],
         [(T.B_PM_ON, 'o:pm', GREEN) if personal_on else (T.B_PM_OFF, 'o:pm', RED)],
         [(T.B_DEL_ON, 'o:pmdel', GREEN) if await db(store.get, 'pm_delete', '1', default='') == '1' else
          (T.B_DEL_OFF, 'o:pmdel', RED)] if personal_on else [])
+
+
+MAILS_PAGE, MAIL_SHORT = 6, 400
+
+
+def turn_keys(page, count, size, link):
+    pages = max(1, -(-count // size))
+    return ([(T.B_PREV, link.format(page - 1), None)] if page else []) + (
+        [(f'{page + 1} / {pages}', link.format(page), None)] if pages > 1 else []) + (
+        [(T.B_NEXT, link.format(page + 1), None)] if page + 1 < pages else [])
+
+
+async def inbox_screen(page=0):
+    """أسامي اللي بعتوا بس، والرسايل ما تظهرش غير لما يدوس على الاسم."""
+    count, new = await db(store.mail_count, default=(0, 0))
+    people, start, rows = await db(store.mail_people, max(0, page) * PAGE, PAGE, default=(0, 0, []))
+    keys = [[((T.INBOX_PERSON_NEW if fresh else T.INBOX_PERSON).format(name=(name or T.NO_NAME)[:30], count=total, new=fresh),
+              f'o:mail:{uid}:0', GREEN if fresh else None)] for uid, name, _, total, fresh, _ in rows]
+    text = T.INBOX.format(count=count, new=new) if rows else T.INBOX_NONE
+    return text, keyboard(*keys, turn_keys(start // PAGE, people, PAGE, 'o:inbox:{}'), [(T.B_BACK, 'o:home')])
+
+
+async def mail_screen(uid, page=0):
+    count, start, rows = await db(store.mails, uid, max(0, page) * MAILS_PAGE, MAILS_PAGE, default=(0, 0, []))
+    if not rows:
+        return await inbox_screen()
+    lines, keys = [], []
+    for number, (key, _, _, kind, body, added, seen) in enumerate(rows, start + 1):
+        label_ = T.MAIL_KINDS[kind]
+        short = html.escape(body[:MAIL_SHORT]) + ('…' if len(body) > MAIL_SHORT else '')
+        if kind != 'text':
+            short = f'{label_}\n{short}' if short else label_
+        lines.append(T.MAIL_LINE.format(number=number, mark='' if seen else '🔴 ', body=short,
+                                        when=f'{last_seen(added[:10])}  {added[11:16]}'))
+        if kind != 'text' or len(body) > MAIL_SHORT:
+            keys.append((f'{number}. {label_}', f'o:open:{key}', BLUE))
+    await db(store.read_mails, [row[0] for row in rows if not row[6]])
+    name, username = rows[0][1], rows[0][2]
+    text = T.MAILS.format(name=html.escape(name or T.NO_NAME), id=uid, count=count, lines='\n'.join(lines),
+                          username=f'@{html.escape(username)}' if username else T.NO_USERNAME)
+    return text, keyboard(*[keys[n:n + 2] for n in range(0, len(keys), 2)],
+                          turn_keys(start // MAILS_PAGE, count, MAILS_PAGE, f'o:mail:{uid}:{{}}'),
+                          ([(T.B_PM_OPEN, f'https://t.me/{username}', GREEN)] if username else []) + [
+                              (T.B_MAIL_DROP, f'o:drop:{uid}', RED)], [(T.B_BACK, 'o:inbox:0', None)])
+
+
+async def open_mail(query, bot, key):
+    """الصورة أو الصوت أو الرسالة الطويلة، في رسالة لوحدها ومعاها زرار إخفاء."""
+    row = await db(store.mail, key)
+    hide = keyboard([(T.B_MAIL_HIDE, 'o:hide', RED)])
+    try:
+        if not row:
+            raise BadRequest('missing')
+        kind, body, file_id = row
+        if kind == 'text':
+            await bot.send_message(OWNER, body, parse_mode=None, reply_markup=hide)
+        else:
+            extra = {} if kind in ('sticker', 'video_note') else {'caption': html.escape(body[:1000]) or None}
+            await getattr(bot, f'send_{kind}')(OWNER, file_id, reply_markup=hide, **extra)
+        await query.answer()
+    except TelegramError as error:
+        log.warning("فتح رسالة: %s", error)
+        await query.answer(T.MAIL_GONE, show_alert=True)
 
 
 async def crowd_screen():
@@ -1966,7 +2021,7 @@ async def user_screen(uid, back='0:all'):
 
 def owner_keys():
     return ReplyKeyboardMarkup(
-        [[KeyboardButton(T.K_SEND, style=GREEN), KeyboardButton(T.K_USERS, style=BLUE)], [KeyboardButton(T.K_HOME, style=GREEN), KeyboardButton(T.K_PANEL, style=RED)]], resize_keyboard=True, is_persistent=True)
+        [[KeyboardButton(T.K_SEND, style=GREEN), KeyboardButton(T.K_USERS, style=BLUE)], [KeyboardButton(T.K_INBOX, style=BLUE)], [KeyboardButton(T.K_HOME, style=GREEN), KeyboardButton(T.K_PANEL, style=RED)]], resize_keyboard=True, is_persistent=True)
 
 
 async def owner_key(message, context, uid):
@@ -1974,7 +2029,7 @@ async def owner_key(message, context, uid):
     text = message.text.strip()
     old = {'إرسال رسالة': T.K_SEND, 'عدد المستخدمين': T.K_USERS, 'لوحة التحكم': T.K_PANEL, '📢 إرسال للجميع': T.K_SEND, '📊 عدد المستخدمين': T.K_USERS, '⬇️ تحميل فيديو (عادي)': 'home',
            '⬇ تحميل فيديو (عادي)': 'home'}
-    key = 'home' if text == T.K_HOME else old.get(text, text if text in (T.K_SEND, T.K_USERS, T.K_PANEL) else None)
+    key = 'home' if text == T.K_HOME else old.get(text, text if text in (T.K_SEND, T.K_USERS, T.K_PANEL, T.K_INBOX) else None)
     if not key:
         return False
     if OWNER and uid == OWNER:
@@ -1986,6 +2041,8 @@ async def owner_key(message, context, uid):
             screen = send_screen()
         elif key == T.K_USERS:
             screen = await crowd_screen()
+        elif key == T.K_INBOX:
+            screen = await inbox_screen()
         else:
             screen = await (home_screen(uid) if key == 'home' else admin_screen(context.bot))
         await lock_vault(context.bot, uid)
@@ -2045,6 +2102,13 @@ async def on_admin(update: Update, context: Context):
         return
     page, _, value = query.data[2:].partition(':')
     message = query.message
+    if page == 'open':
+        await open_mail(query, context.bot, value)
+        return
+    if page == 'hide':
+        await query.answer()
+        await remove(message)
+        return
     if page == 'pm':
         if not await db(store.get, 'pm_link', default=''):
             await query.answer()
@@ -2099,6 +2163,19 @@ async def on_admin(update: Update, context: Context):
     elif page == 'user':
         target, _, back = value.partition(':')
         await edit(message, *await user_screen(int(target), back or '0:all'))
+    elif page == 'inbox':
+        await edit(message, *await inbox_screen(int(value)))
+    elif page == 'mail':
+        target, _, number = value.partition(':')
+        await edit(message, *await mail_screen(int(target), int(number or 0)))
+    elif page == 'drop':
+        rows = (await db(store.mails, int(value), 0, 1, default=(0, 0, [])))[2]
+        name = html.escape(rows[0][1] or T.NO_NAME) if rows else T.NO_NAME
+        await edit(message, T.MAIL_DROP_ASK.format(name=name), keyboard(
+            [(T.B_MAIL_DROP_YES, f'o:dropyes:{value}', RED)], [(T.B_BACK, f'o:mail:{value}:0', None)]))
+    elif page == 'dropyes':
+        await db(store.drop_mails, int(value))
+        await edit(message, *await inbox_screen())
     elif page == 'count':
         await edit(message, *await crowd_screen())
     elif page == 'find':

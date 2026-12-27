@@ -20,6 +20,8 @@ SCHEMA = (
     " ok INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS payouts (id TEXT PRIMARY KEY, uid BIGINT NOT NULL, amount INTEGER NOT NULL,"
     " state TEXT NOT NULL, day TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS mails (id TEXT PRIMARY KEY, uid BIGINT NOT NULL, name TEXT NOT NULL, username TEXT NOT NULL,"
+    " kind TEXT NOT NULL, body TEXT NOT NULL, file_id TEXT NOT NULL, added TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
 )
 ON, MUTED, BLOCKED = 0, 1, 2
@@ -163,6 +165,43 @@ class Store:
         rows = self.run(fields + "id = ?", int(who)) if who.isdecimal() and len(who) < 18 else \
             self.run(fields + "username <> '' AND LOWER(username) = ?", who.lstrip('@').lower())
         return dict(zip(('id', 'name', 'username', 'joined', 'last_day', 'total', 'state'), rows[0])) if rows else None
+
+    # ---------- رسائل المستخدمين ----------
+    def add_mail(self, name, uid, person, username, kind, body, file_id):
+        added = datetime.now(ZoneInfo('Africa/Cairo')).strftime('%Y-%m-%d %H:%M:%S.%f')
+        self.run("INSERT INTO mails (id, uid, name, username, kind, body, file_id, added) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                 name, uid, person, username, kind, body, file_id, added)
+
+    def mail_count(self):
+        """(كل الرسايل, الجديد منها)."""
+        row = self.run("SELECT COUNT(*), COALESCE(SUM(CASE WHEN seen = 0 THEN 1 ELSE 0 END), 0) FROM mails")[0]
+        return int(row[0]), int(row[1])
+
+    def mail_people(self, start, count):
+        """(عدد الأشخاص, البداية, [(uid, الاسم, اليوزر, كل رسايله, الجديد, آخر رسالة)])."""
+        size = self.run("SELECT COUNT(DISTINCT uid) FROM mails")[0][0]
+        start = max(0, min(start, (size - 1) // count * count))
+        return size, start, self.run(
+            "SELECT uid, MAX(name), MAX(username), COUNT(*), SUM(CASE WHEN seen = 0 THEN 1 ELSE 0 END), MAX(added) FROM mails"
+            " GROUP BY uid ORDER BY MAX(added) DESC LIMIT ? OFFSET ?", count, start)
+
+    def mails(self, uid, start, count):
+        """رسايل شخص واحد، الأحدث الأول. (العدد, البداية, الصفوف)."""
+        size = self.run("SELECT COUNT(*) FROM mails WHERE uid = ?", uid)[0][0]
+        start = max(0, min(start, (size - 1) // count * count))
+        return size, start, self.run("SELECT id, name, username, kind, body, added, seen FROM mails WHERE uid = ?"
+                                     " ORDER BY added DESC, id LIMIT ? OFFSET ?", uid, count, start)
+
+    def mail(self, name):
+        rows = self.run("SELECT kind, body, file_id FROM mails WHERE id = ?", name)
+        return rows[0] if rows else None
+
+    def read_mails(self, names):
+        for name in names:
+            self.run("UPDATE mails SET seen = 1 WHERE id = ?", name)
+
+    def drop_mails(self, uid):
+        self.run("DELETE FROM mails WHERE uid = ?", uid)
 
     # ---------- الدعوات ----------
     def invite(self, uid, by):
