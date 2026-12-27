@@ -13,3 +13,5 @@ services:
         sync: false
       - key: DATABASE_URL
         sync: false
+      - key: VAULT_SECRET
+        generateValue: true

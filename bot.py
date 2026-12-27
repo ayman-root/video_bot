@@ -152,11 +152,11 @@ async def in_thread(job, work, status=None, part=''):
 
 
 # ---------- الشاشات ----------
-async def home_screen(uid):
+async def home_screen(uid, full=True):
     state = await db(store.state, uid, default=ON)
-    return T.WELCOME, keyboard(
+    return T.WELCOME if full else T.HOME, keyboard(
         [(T.B_DOWNLOAD, 'go:dl')], *sections(),
-        [(T.B_PHONE, 'go:phone'), (T.B_QR, 'go:qr')], [(T.B_CALC, 'go:calc')],
+        [(T.B_PHONE, 'go:phone'), (T.B_QR, 'go:qr')], [(T.B_CALC, 'go:calc'), (T.B_GUIDE, 'go:guide')],
         [(T.B_SHARE, share['url'], None), (T.B_CONTACT, 'go:contact', None)],
         [(T.B_NOTIFY_OFF, 'go:notify', RED) if state == MUTED else (T.B_NOTIFY_ON, 'go:notify', None)])
 
@@ -327,7 +327,7 @@ async def on_text(update: Update, context: Context):
         await store_file(message, context.bot)
         return
     wait = context.user_data.get('wait') if private else None
-    if wait and wait[0] in ('calc', 'pin') and not re.search(r'https?://', text):
+    if wait and wait[0] in ('calc', 'pin', 'reset', 'code') and not re.search(r'https?://', text):
         await on_calc(message, context, wait, text)
         return
     if wait and wait[0] == 'send' and uid == OWNER:
@@ -924,7 +924,19 @@ async def on_calc(message, context, wait, text):
         await new_pin(message, context, wait, typed)
         return
     lock = await db(store.vault_lock, uid)
-    if text.strip() == T.VAULT_WORD and not lock:
+    if wait[0] == 'reset':
+        await reset_phone(message, context, text)
+        return
+    if wait[0] == 'code':
+        await reset_code(message, context, typed)
+        return
+    if lock and text.strip() in T.VAULT_WORDS:
+        await message.reply_text(T.VAULT_HAVE)
+        return
+    if lock and text.strip() in T.VAULT_FORGOT_WORDS:
+        await start_reset(message, context)
+        return
+    if text.strip() in T.VAULT_WORDS:
         await remove(message)
         if not (store.permanent or saved['ready']):
             await message.chat.send_message(T.VAULT_OFF)
@@ -970,12 +982,134 @@ async def new_pin(message, context, wait, typed):
     await save_backup(context.bot)
     await message.chat.send_message(T.VAULT_READY)
     await open_vault(context.bot, uid, key)
+    if vault.SECRET and not await db(store.rescue, uid, default=True):
+        note = await message.chat.send_message(T.RESCUE_ASK, reply_markup=keyboard(
+            [(T.B_RESCUE_YES, 'v:rescue', GREEN)], [(T.B_RESCUE_NO, 'v:norescue', None)]))
+        open_vaults[uid]['shown'].append(note.message_id)
+
+
+# ---------- استرجاع الرقم السري ----------
+reset_tries, reset_codes = {}, {}
+
+
+def owner_or_no_keys(uid):
+    return owner_keys() if uid == OWNER else ReplyKeyboardRemove()
+
+
+async def contact_shared(update: Update, context: Context):
+    """المستخدم أكد رقمه من زرار تليجرام، فالرقم مضمون إنه بتاعه."""
+    message, uid = update.message, update.effective_user.id
+    session, contact = open_vaults.get(uid), message.contact
+    if context.user_data.get('wait') != ('rescue',) or not session:
+        return
+    await remove(message)
+    if contact.user_id != uid:
+        await message.chat.send_message(T.RESCUE_WRONG)
+        return
+    context.user_data.pop('wait', None)
+    number = '+' + ''.join(c for c in contact.phone_number if c.isdigit())
+    await asyncio.to_thread(store.set_rescue, uid, vault.keep_spare(uid, session['key']), vault.phone_mark(uid, number))
+    await save_backup(context.bot)
+    await message.chat.send_message(T.RESCUE_DONE, reply_markup=owner_or_no_keys(uid))
+    await edit(session['menu'], *await vault_screen(uid))
+
+
+async def start_reset(message, context):
+    uid = message.from_user.id
+    row = await db(store.rescue, uid)
+    if not row or not vault.SECRET:
+        await message.reply_text(T.RESET_NONE)
+    elif row[2]:
+        await message.reply_text(T.RESET_PENDING.format(hours=max(1, round((row[2] - time.time()) / 3600))),
+                                 reply_markup=keyboard([(T.B_RESET_CANCEL, 'r:cancel', RED)]))
+    else:
+        context.user_data['wait'] = ('reset',)
+        await message.reply_text(T.RESET_PHONE, reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
+
+
+async def reset_phone(message, context, text):
+    uid = message.from_user.id
+    row = await db(store.rescue, uid)
+    recent = [t for t in reset_tries.get(uid, []) if time.time() - t < 86400]
+    if not row or len(recent) >= 5:
+        context.user_data.pop('wait', None)
+        await message.reply_text(T.RESET_MANY if row else T.RESET_NONE)
+        return
+    reset_tries[uid] = recent + [time.time()]
+    await remove(message)
+    found = phone.parse(text[:40])
+    number = f'+{found.country_code}{phone.phonenumbers.national_significant_number(found)}' if found else \
+        '+' + ''.join(c for c in vault.digits(text) if c.isdigit())
+    if not vault.same(vault.phone_mark(uid, number), row[1]):
+        await message.chat.send_message(T.RESET_BAD)
+        return
+    context.user_data.pop('wait', None)
+    await asyncio.to_thread(store.set_reset, uid, int(time.time() + T.RESET_HOURS * 3600))
+    await save_backup(context.bot)
+    await message.chat.send_message(T.RESET_WAIT.format(hours=T.RESET_HOURS), reply_markup=keyboard(
+        [(T.B_RESET_CANCEL, 'r:cancel', RED)]))
+
+
+async def reset_code(message, context, typed):
+    uid = message.from_user.id
+    code, until, tries = reset_codes.get(uid, ('', 0, 0))
+    row = await db(store.rescue, uid)
+    await remove(message)
+    good = code and time.time() < until and tries < 5 and row and row[2] and vault.same(typed, code)
+    if code:
+        reset_codes[uid] = (code, until, tries + 1)
+    key = vault.use_spare(uid, row[0]) if good else None
+    if not key:
+        await message.chat.send_message(T.RESET_CODE_BAD)
+        return
+    reset_codes.pop(uid, None)
+    await asyncio.to_thread(store.set_reset, uid, 0)
+    context.user_data['wait'] = ('pin', None, key)
+    await message.chat.send_message(T.VAULT_PIN_NEW)
+
+
+async def on_reset(update: Update, context: Context):
+    query = update.callback_query
+    uid, page = query.from_user.id, query.data[2:]
+    row = await db(store.rescue, uid)
+    await query.answer()
+    if page == 'cancel':
+        reset_codes.pop(uid, None)
+        await asyncio.to_thread(store.set_reset, uid, 0)
+        await save_backup(context.bot)
+        await edit(query.message, T.RESET_STOPPED)
+    elif page == 'code' and row and 0 < row[2] <= time.time():
+        code = f'{secrets.randbelow(10 ** 6):06}'
+        reset_codes[uid] = (code, time.time() + 600, 0)
+        context.user_data['wait'] = ('code',)
+        await edit(query.message, T.RESET_CODE.format(code=code), keyboard([(T.B_RESET_CANCEL, 'r:cancel', RED)]))
+    else:
+        await edit(query.message, T.CANCELLED)
+
+
+told = set()
+
+
+async def tell_due(bot):
+    """المهلة خلصت: نبعتله زرار الكود، مرة واحدة."""
+    due = set(await db(store.due_resets, int(time.time()), default=[]))
+    told.intersection_update(due)
+    for uid in due - told:
+        told.add(uid)
+        try:
+            await bot.send_message(uid, T.RESET_READY, reply_markup=keyboard(
+                [(T.B_RESET_CODE, 'r:code', GREEN)], [(T.B_RESET_CANCEL, 'r:cancel', RED)]))
+        except TelegramError as error:
+            log.warning("كود الخزنة: %s", error)
 
 
 async def vault_screen(uid):
     count = len(await db(store.vault_files, uid, default=[]))
+    rescue = await db(store.rescue, uid)
     return T.VAULT.format(count=count), keyboard(
-        [(T.B_V_SHOW, 'v:show:0', GREEN)], [(T.B_V_PIN, 'v:pin'), (T.B_V_DROP, 'v:drop', None)], [(T.B_V_LOCK, 'v:lock', RED)])
+        [(T.B_V_SHOW, 'v:show:0', GREEN)],
+        [(T.B_V_RESCUE_ON, 'v:unrescue', None) if rescue else (T.B_V_RESCUE_OFF, 'v:rescue')] if vault.SECRET else [],
+        [(T.B_V_PIN, 'v:pin'), (T.B_V_DROP, 'v:drop', None)], [(T.B_V_LOCK, 'v:lock', RED)])
 
 
 async def open_vault(bot, uid, key):
@@ -983,6 +1117,34 @@ async def open_vault(bot, uid, key):
     text, markup = await vault_screen(uid)
     menu = await bot.send_message(uid, text, reply_markup=markup, protect_content=True)
     open_vaults[uid] = {'key': key, 'menu': menu, 'shown': [], 'time': time.time()}
+    if (await db(store.rescue, uid) or (0, 0, 0))[2]:      # افتكر الرقم، فمفيش داعي لطلب التعيين
+        await db(store.set_reset, uid, 0)
+    task = asyncio.create_task(move_old_files(bot, uid))
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+
+
+async def move_old_files(bot, uid):
+    """ملفات النسخ القديمة كانت في شات المستخدم، فننقلها لمكان ما يتأثرش لو مسح الشات."""
+    if not OWNER:
+        return
+    moved = []
+    try:
+        for name, file_id, message_id, place in await asyncio.to_thread(store.vault_files, uid):
+            if place or message_id > 0:
+                continue
+            sent = await bot.send_document(OWNER, file_id, caption=T.VAULT_KEEP, disable_notification=True)
+            await asyncio.to_thread(store.move_vault_file, uid, name, sent.document.file_id, sent.message_id, OWNER)
+            moved.append(-message_id)
+            await asyncio.sleep(0.5)
+    except (TelegramError, OSError) as error:
+        log.warning("نقل الخزنة: %s", error)
+    if moved and await save_backup(bot):
+        for message_id in moved:
+            try:
+                await bot.delete_message(uid, message_id)
+            except TelegramError:
+                pass
 
 
 async def lock_vault(bot, uid):
@@ -1001,13 +1163,17 @@ async def lock_vault(bot, uid):
 async def close_idle(bot):
     while True:
         await asyncio.sleep(20)
+        try:
+            await tell_due(bot)
+        except Exception:
+            log.exception("كود الخزنة")
         for uid, session in list(open_vaults.items()):
             if time.time() - session['time'] > VAULT_SECONDS:
                 await lock_vault(bot, uid)
 
 
 async def store_file(message, bot):
-    """يشفّر الملف ويسيبه في نفس الشات كملف مقفول محدش يعرف يفتحه، وما يمسحوش من الشات غير بعد ما نتأكد إنه اتسجل."""
+    """يشفّر الملف ويحفظه في شات المالك كملف مقفول، فلو المستخدم مسح الشات يفضل موجود. وما يمسحوش من الشات غير بعد ما نتأكد إنه اتسجل."""
     uid = message.from_user.id
     session = open_vaults[uid]
     session['time'] = time.time()
@@ -1017,7 +1183,7 @@ async def store_file(message, bot):
         note = await bot.send_message(uid, text)
         session['shown'].append(note.message_id)
 
-    if not kind:
+    if not kind or not OWNER:
         await say(T.VAULT_FAIL)
         return
     item = getattr(message, kind)
@@ -1034,9 +1200,9 @@ async def store_file(message, bot):
             info = {'kind': kind, 'name': getattr(item, 'file_name', None) or '', 'caption': message.caption or ''}
             blob = await asyncio.to_thread(vault.seal, session['key'], info, data)
             name = secrets.token_hex(8)
-            sent = await bot.send_document(uid, blob, filename=f'calc_{name[:6]}.dat', disable_notification=True,
+            sent = await bot.send_document(OWNER, blob, filename=f'calc_{name[:6]}.dat', caption=T.VAULT_KEEP, disable_notification=True,
                                            read_timeout=120, write_timeout=180)
-        await asyncio.to_thread(store.add_vault_file, uid, name, sent.document.file_id, -sent.message_id)
+        await asyncio.to_thread(store.add_vault_file, uid, name, sent.document.file_id, sent.message_id, OWNER)
         if not await save_backup(bot):
             raise OSError('backup pending')
     except Exception as error:
@@ -1086,7 +1252,7 @@ async def on_vault(update: Update, context: Context):
         await query.answer()
         busy.add(uid)
         try:
-            for name, file_id, _ in files[first:first + VAULT_PAGE]:
+            for name, file_id, *_ in files[first:first + VAULT_PAGE]:
                 if open_vaults.get(uid) is not session:
                     return
                 async with slots:
@@ -1112,6 +1278,18 @@ async def on_vault(update: Update, context: Context):
         context.user_data['wait'] = ('pin', None, session['key'])
         note = await bot.send_message(uid, T.VAULT_PIN_NEW, reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
         session['shown'].append(note.message_id)
+    elif page == 'rescue' and vault.SECRET:
+        context.user_data['wait'] = ('rescue',)
+        note = await bot.send_message(uid, T.RESCUE_SHARE, reply_markup=ReplyKeyboardMarkup(
+            [[KeyboardButton(T.K_RESCUE_SHARE, request_contact=True, style=GREEN)]], resize_keyboard=True, one_time_keyboard=True))
+        session['shown'].append(note.message_id)
+    elif page == 'norescue':
+        await remove(query.message)
+    elif page == 'unrescue':
+        await asyncio.to_thread(store.drop_rescue, uid)
+        await save_backup(bot)
+        session['shown'].append((await bot.send_message(uid, T.RESCUE_REMOVED)).message_id)
+        await edit(session['menu'], *await vault_screen(uid))
     elif page == 'drop':
         await edit(session['menu'], T.VAULT_SURE, keyboard([(T.B_V_SURE, 'v:sure', RED)], [(T.B_BACK, 'v:home', None)]))
     elif page in ('del', 'sure'):
@@ -1123,9 +1301,9 @@ async def on_vault(update: Update, context: Context):
             await asyncio.to_thread(store.drop_vault_file, uid, rest[0])
         await save_backup(bot)
         old_place = int(await db(store.get, 'storage', default='') or 0)
-        for _, _, message_id in gone:      # بالسالب = في شات المستخدم، وبالموجب = من النسخة القديمة اللي كانت في قناة
+        for _, _, message_id, place in gone:      # من غير مكان = نسخة قديمة: بالسالب في شات المستخدم، وبالموجب في قناة
             try:
-                await bot.delete_message(uid if message_id < 0 else old_place, abs(message_id))
+                await bot.delete_message(place or (uid if message_id < 0 else old_place), abs(message_id))
             except TelegramError as error:
                 log.warning("مسح من الخزنة: %s", error)
         if page == 'sure':
@@ -1167,7 +1345,9 @@ async def on_go(update: Update, context: Context):
     if page in ('home', 'notify'):
         context.user_data.pop('pdf', None)
         context.user_data.pop('merge', None)
-        await edit(message, *await home_screen(uid))
+        await edit(message, *await home_screen(uid, full=False))
+    elif page == 'guide':
+        await edit(message, T.WELCOME, back)
     elif page in ('dl', 'video', 'sound', 'photo', 'files'):
         extra = {'photo': [(T.B_PDF, 'go:pdf')], 'files': [(T.B_PDF, 'go:pdf')]}.get(page, [])
         if page == 'photo':
@@ -1413,7 +1593,7 @@ async def owner_key(message, context, uid):
         elif key == T.K_USERS:
             screen = await users_screen(0)
         else:
-            screen = await (home_screen(uid) if key == 'home' else admin_screen(context.bot))
+            screen = await (home_screen(uid, full=False) if key == 'home' else admin_screen(context.bot))
         await message.reply_text(screen[0], reply_markup=screen[1])
         return True
     if text not in old:
@@ -1663,10 +1843,11 @@ def build():
     for name, handler in (('start', start), ('help', show_help), ('id', show_id), ('qr', qr_command),
                           ('pdf', pdf_command), ('phone', phone_command), ('admin', admin)):
         app.add_handler(CommandHandler(name, handler, filters=new & private))
+    app.add_handler(MessageHandler(new & private & filters.CONTACT, contact_shared))
     files = filters.AUDIO | filters.VOICE | filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.VIDEO_NOTE | filters.Document.ALL
     app.add_handler(MessageHandler(new & private & files & ~filters.CaptionRegex(r'https?://'), on_media))
     app.add_handler(MessageHandler(new & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_text))
-    for pattern, handler in ((r'^d:[hmlac]:', on_download), (r'^(a:|v:tools$)', on_under_video), (r'^v:', on_vault), (r'^[ts]:', on_tool),
+    for pattern, handler in ((r'^d:[hmlac]:', on_download), (r'^(a:|v:tools$)', on_under_video), (r'^v:', on_vault), (r'^r:', on_reset), (r'^[ts]:', on_tool),
                              (r'^p:', on_photo_tool), (r'^f:', on_doc), (r'^go:', on_go), (r'^o:', on_admin), (r'', on_old)):
         app.add_handler(CallbackQueryHandler(handler, pattern=pattern))
     app.add_error_handler(on_error)

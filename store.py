@@ -14,6 +14,8 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS vaults (uid BIGINT PRIMARY KEY, lock TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS vault_files (id TEXT PRIMARY KEY, uid BIGINT NOT NULL, file_id TEXT NOT NULL,"
     " message_id BIGINT NOT NULL, added TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS vault_rescue (uid BIGINT PRIMARY KEY, spare TEXT NOT NULL, phone TEXT NOT NULL,"
+    " ready_at BIGINT NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
 )
 ON, MUTED, BLOCKED = 0, 1, 2
@@ -38,6 +40,10 @@ class Store:
             self.con = sqlite3.connect(self.file, check_same_thread=False, isolation_level=None)
         for line in SCHEMA:
             self.con.execute(line)
+        try:         # النسخ القديمة ماكانش فيها مكان الملف
+            self.con.execute("ALTER TABLE vault_files ADD COLUMN place BIGINT NOT NULL DEFAULT 0")
+        except Exception:
+            pass
 
     def run(self, sql, *args):
         if self.url:
@@ -135,14 +141,14 @@ class Store:
     def set_vault_lock(self, uid, lock):
         self.run("INSERT INTO vaults (uid, lock) VALUES (?, ?) ON CONFLICT (uid) DO UPDATE SET lock = excluded.lock", uid, lock)
 
-    def add_vault_file(self, uid, name, file_id, message_id):
+    def add_vault_file(self, uid, name, file_id, message_id, place):
         added = datetime.now(ZoneInfo('UTC')).isoformat()
-        self.run("INSERT INTO vault_files (id, uid, file_id, message_id, added) VALUES (?, ?, ?, ?, ?)",
-                 name, uid, file_id, message_id, added)
+        self.run("INSERT INTO vault_files (id, uid, file_id, message_id, added, place) VALUES (?, ?, ?, ?, ?, ?)",
+                 name, uid, file_id, message_id, added, place)
 
     def vault_files(self, uid):
-        """الأحدث الأول: (id, file_id, message_id)."""
-        return self.run("SELECT id, file_id, message_id FROM vault_files WHERE uid = ? ORDER BY added DESC, id", uid)
+        """الأحدث الأول: (id, file_id, message_id, place)."""
+        return self.run("SELECT id, file_id, message_id, place FROM vault_files WHERE uid = ? ORDER BY added DESC, id", uid)
 
     def drop_vault_file(self, uid, name):
         self.run("DELETE FROM vault_files WHERE uid = ? AND id = ?", uid, name)
@@ -150,6 +156,29 @@ class Store:
     def drop_vault(self, uid):
         self.run("DELETE FROM vault_files WHERE uid = ?", uid)
         self.run("DELETE FROM vaults WHERE uid = ?", uid)
+        self.run("DELETE FROM vault_rescue WHERE uid = ?", uid)
+
+    def move_vault_file(self, uid, name, file_id, message_id, place):
+        self.run("UPDATE vault_files SET file_id = ?, message_id = ?, place = ? WHERE uid = ? AND id = ?",
+                 file_id, message_id, place, uid, name)
+
+    def rescue(self, uid):
+        """(المفتاح الاحتياطي, بصمة الرقم, وقت السماح) أو None."""
+        rows = self.run("SELECT spare, phone, ready_at FROM vault_rescue WHERE uid = ?", uid)
+        return rows[0] if rows else None
+
+    def set_rescue(self, uid, spare, phone):
+        self.run("INSERT INTO vault_rescue (uid, spare, phone, ready_at) VALUES (?, ?, ?, 0) ON CONFLICT (uid)"
+                 " DO UPDATE SET spare = excluded.spare, phone = excluded.phone, ready_at = 0", uid, spare, phone)
+
+    def drop_rescue(self, uid):
+        self.run("DELETE FROM vault_rescue WHERE uid = ?", uid)
+
+    def set_reset(self, uid, ready_at):
+        self.run("UPDATE vault_rescue SET ready_at = ? WHERE uid = ?", ready_at, uid)
+
+    def due_resets(self, now):
+        return [r[0] for r in self.run("SELECT uid FROM vault_rescue WHERE ready_at > 0 AND ready_at <= ?", now)]
 
     def stats(self):
         day = today()

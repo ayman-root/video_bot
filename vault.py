@@ -1,10 +1,11 @@
 """تشفير الخزنة، والحاسبة اللي بتخبيها.
 
 كل خزنة ليها مفتاح عشوائي، والمفتاح نفسه مقفول بالرقم السري. من غير الرقم محدش يقدر يفتح الملفات،
-لا المالك ولا اللي معاه قاعدة البيانات، ومفيش طريقة نرجّع رقم منسي.
+ولا اللي معاه قاعدة البيانات. واللي يفعّل الاسترجاع، بنحفظله نسخة من المفتاح مقفولة بسر السيرفر.
 """
 import ast
 import hashlib
+import hmac
 import json
 import operator
 import os
@@ -31,6 +32,37 @@ def unwrap(pin, wrapped):
         return AESGCM(_lock(pin, raw[:16])).decrypt(raw[16:28], raw[28:], b'vault-key')
     except InvalidTag:
         return None
+
+
+# ---------- استرجاع الرقم السري (اختياري) ----------
+SECRET = os.environ.get('VAULT_SECRET', '').strip()     # بيتولّد لوحده في Render، ومش في الكود ولا في قاعدة البيانات
+
+
+def _server(purpose, uid):
+    return hmac.new(SECRET.encode(), f'{purpose}:{uid}'.encode(), hashlib.sha256).digest()
+
+
+def keep_spare(uid, key):
+    """نسخة من مفتاح الخزنة مقفولة بسر السيرفر، للي اختار الاسترجاع بس."""
+    nonce = os.urandom(12)
+    return (nonce + AESGCM(_server('key', uid)).encrypt(nonce, key, b'vault-spare')).hex()
+
+
+def use_spare(uid, spare):
+    raw = bytes.fromhex(spare)
+    try:
+        return AESGCM(_server('key', uid)).decrypt(raw[:12], raw[12:], b'vault-spare')
+    except InvalidTag:
+        return None
+
+
+def phone_mark(uid, number):
+    """بصمة الرقم، عشان نقارن بيها من غير ما نحفظ الرقم نفسه."""
+    return hmac.new(_server('phone', uid), number.encode(), hashlib.sha256).hexdigest()
+
+
+def same(one, two):
+    return hmac.compare_digest(one.encode(), two.encode())
 
 
 def seal(key, info, data):
