@@ -330,6 +330,8 @@ async def gate(update: Update, context: Context):
         return
     if query:
         await query.answer()
+    if update.message and update.message.text == '/start pm':      # نفتكر إنه جاي من الشات، ونرجّعه بعد الاشتراك
+        context.user_data['from_pm'] = True
     if time.time() - asked.get(user.id, 0) > 3:
         if len(asked) > 5000:
             asked.clear()
@@ -376,18 +378,15 @@ greeted = set()      # المالك بيتبعتله زراير التحكم م�
 async def start(update: Update, context: Context):
     uid, bot = update.effective_user.id, context.bot
     await drop_ask(bot, uid, context)
+    from_chat = context.args == ['pm'] or context.user_data.get('from_pm')
     context.user_data.clear()
     await lock_vault(bot, uid)
     await db(store.seen, uid)
     if OWNER and uid == OWNER and uid not in greeted:
         greeted.add(uid)
         await update.message.reply_text(T.OWNER_HELLO, reply_markup=owner_keys())
-    if context.args == ['pm'] and OWNER and uid != OWNER:
-        try:
-            owner = (await bot.get_chat(OWNER)).username
-        except TelegramError:
-            owner = None
-        await panel(bot, uid, T.PM_BACK, home_key([(T.B_PM_BACK, f'https://t.me/{owner}', GREEN)] if owner else []), fresh=True)
+    if from_chat and OWNER and uid != OWNER:
+        await back_to_chat(bot, uid)
         return
     if uid in guides:                    # نسخة واحدة من الدليل في الشات
         await remove(guides.pop(uid))
@@ -1773,6 +1772,9 @@ async def on_go(update: Update, context: Context):
             await query.answer(T.JOIN_NOT_YET, show_alert=True)
             return
         await query.answer()
+        if context.user_data.pop('from_pm', None) and OWNER and uid != OWNER:
+            await back_to_chat(context.bot, uid)
+            return
         await edit(message, T.JOIN_THANKS, (await home_screen(uid))[1])
         return
     if page == 'mute':     # زرار تحت رسالة الإشعارات
@@ -1842,6 +1844,7 @@ async def on_old(update: Update, context: Context):
 
 # ---------- لوحة المالك ----------
 # ---------- الخاص بتاع المالك (Chat Automation) ----------
+waiting = {}      # رسالة الانضمام اللي لسه في الخاص: (التوصيلة, رقم الرسالة)
 prompted = {}     # آخر مرة بعتنا لكل شخص رسالة "ادخل البوت الأول"
 connections = {}  # رقم التوصيلة: None لو مش بتاعة المالك، وإلا هل مسموح بالمسح
 
@@ -1882,6 +1885,23 @@ def visitor_keys(bot):
     return keyboard([(T.B_PM_JOIN, f'https://t.me/{bot.username}?start=pm', BLUE)], [(T.B_PM_CHECK, 'pm:check', GREEN)])
 
 
+async def back_to_chat(bot, uid):
+    """خلص الانضمام: زرار يرجّعه للشات، ورسالة تفعيل توصله هناك فتطلعله كإشعار."""
+    try:
+        owner = (await bot.get_chat(OWNER)).username
+    except TelegramError:
+        owner = None
+    await panel(bot, uid, T.PM_BACK, home_key([(T.B_PM_BACK, f'https://t.me/{owner}', GREEN)] if owner else []), fresh=True)
+    link, old = waiting.pop(uid, (None, None))
+    if not link or connections.get(link, True) is None:
+        return
+    try:
+        await bot.send_message(uid, T.PM_OK, business_connection_id=link)
+        await bot.delete_business_messages(link, [old])      # رسالة "انضم" خلاص مالهاش لازمة
+    except TelegramError as error:
+        log.warning("الرجوع للشات: %s", error)
+
+
 async def check_visitor(query, bot):
     """زرار التحقق اللي في الخاص."""
     message = query.message
@@ -1891,6 +1911,7 @@ async def check_visitor(query, bot):
         await query.answer(T.PM_NOT_YET, show_alert=True)
     else:
         await query.answer()
+        waiting.pop(query.from_user.id, None)
         await bot.edit_message_text(T.PM_OK, chat_id=message.chat.id, message_id=message.message_id,
                                     business_connection_id=message.business_connection_id)
 
@@ -1928,7 +1949,10 @@ async def check_personal(message, bot):
         if len(prompted) > 5000:
             prompted.clear()
         prompted[user.id] = time.time()
-        await bot.send_message(message.chat.id, T.PM_JOIN, business_connection_id=link, reply_markup=visitor_keys(bot))
+        sent = await bot.send_message(message.chat.id, T.PM_JOIN, business_connection_id=link, reply_markup=visitor_keys(bot))
+        if len(waiting) > 5000:
+            waiting.clear()
+        waiting[user.id] = (link, sent.message_id)
 
 
 async def relay(bot, message):
