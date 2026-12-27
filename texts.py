@@ -45,6 +45,13 @@ B_SHARE, B_CONTACT = "🎁 شارك البوت", "💬 كلّمنا"
 B_BACK, B_CANCEL, B_HOME = "‹ رجوع", "إلغاء", "🏠 القايمة"
 B_AGAIN_QR = "🔳 QR تاني"
 B_NOTIFY_ON, B_NOTIFY_OFF = "🔔 الإشعارات شغالة", "🔕 الإشعارات مقفولة"
+SHARE = "<b>🎁 شارك البوت</b>\n\nاختار هتبعته فين، أو انسخ اللينك وحطه في أي مكان:\n<code>{link}</code>"
+SHARE_INVITE = "<b>📤 شارك لينكك</b>\n\nاختار هتبعته فين، أو انسخه وحطه في أي مكان:\n<code>{link}</code>\n\n<i>اللي يدخل من اللينك ده يتحسبلك دعوة.</i>"
+B_SHARE_WA, B_SHARE_FB, B_SHARE_TG, B_SHARE_X = "🟢 واتساب", "🔵 فيسبوك", "✈️ تليجرام", "✖️ إكس (تويتر)"
+B_SHARE_ANY, B_SHARE_COPY = "📲 أي تطبيق تاني", "📋 انسخ اللينك"
+SHARE_PAGE_TITLE, SHARE_PAGE_NOTE = "شارك AR Box", "ماسنجر، إنستجرام، رسائل SMS، أو أي تطبيق عندك"
+SHARE_PAGE_BUTTON = "📲 شارك دلوقتي"
+SHARE_PAGE_COPIED = "✅ اللينك اتنسخ، الصقه في أي مكان"
 SHARE_TEXT = "بوت بيحمّل الفيديوهات ويقص ويحوّل Word وPDF، جرّبه 👌"
 
 ABOUT_DOWNLOAD = (

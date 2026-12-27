@@ -10,6 +10,7 @@ store.py   المستخدمين والإحصائيات
 import asyncio
 import html
 import io
+import json
 import logging
 import os
 import re
@@ -23,7 +24,7 @@ from datetime import date
 from urllib.parse import quote
 
 import segno
-from flask import Flask
+from flask import Flask, request
 from telegram import (BotCommand, BotCommandScopeChat, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaDocument,
                       InputMediaPhoto,
                       KeyboardButton, LinkPreviewOptions, ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyParameters, Update)
@@ -63,6 +64,36 @@ tasks = set()
 @app_flask.route('/')
 def home():
     return "Bot is running 24/7!"
+
+
+SHARE_PAGE = """<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>%(title)s</title><style>body{margin:0;min-height:100vh;display:grid;place-content:center;gap:16px;padding:24px;box-sizing:border-box;
+background:#0b4f56;color:#fff;font:18px/1.6 -apple-system,system-ui,sans-serif;text-align:center}h1{margin:0;font-size:30px}p{margin:0;opacity:.85}
+button{border:0;border-radius:18px;padding:18px 28px;font:700 20px -apple-system,system-ui,sans-serif;color:#20160a;background:#ffb52e}
+button+button{background:#ffffff26;color:#fff}code{direction:ltr;word-break:break-all;opacity:.9}</style>
+<h1>%(title)s</h1><p>%(note)s</p><button id="s">%(any)s</button><button id="c">%(copy)s</button><code>%(link)s</code><p id="m" role="status"></p>
+<script>const d=%(data)s,m=document.getElementById('m');
+async function copy(){try{await navigator.clipboard.writeText(d.url)}catch(e){const t=document.createElement('textarea');t.value=d.url;
+document.body.append(t);t.select();document.execCommand('copy');t.remove()}m.textContent=d.copied}
+document.getElementById('c').onclick=copy;
+document.getElementById('s').onclick=async()=>{if(!navigator.share)return copy();
+try{await navigator.share({text:d.text,url:d.url})}catch(e){if(e.name!=='AbortError')copy()}}</script></html>"""
+
+
+@app_flask.route('/share')
+def share_page():
+    """بتفتح قايمة المشاركة بتاعة الموبايل. اللينك دايمًا للبوت ده بس."""
+    if not share['bot']:
+        return "Bot is starting, try again in a minute.", 503
+    ref = request.args.get('r', '')
+    link = bot_link(ref if re.fullmatch(r'[0-9]{1,16}', ref) else '')
+    data = json.dumps({'text': T.SHARE_TEXT, 'url': link, 'copied': T.SHARE_PAGE_COPIED}).replace('<', '\\u003c')
+    return SHARE_PAGE % {'title': T.SHARE_PAGE_TITLE, 'note': T.SHARE_PAGE_NOTE, 'any': T.SHARE_PAGE_BUTTON, 'copy': T.B_SHARE_COPY,
+                         'link': link, 'data': data}
+
+
+def bot_link(ref=''):
+    return f"https://t.me/{share['bot']}" + (f'?start=ref_{ref}' if ref else '')
 
 
 # ---------- مساعدات ----------
@@ -230,11 +261,28 @@ async def home_screen(uid):
         [(T.B_DOWNLOAD, 'go:dl')], *sections(),
         [(T.B_PHONE, 'go:phone'), (T.B_QR, 'go:qr')], [(T.B_CALC, 'go:calc'), (T.B_GUIDE, 'go:guide')],
         [(T.B_INVITE, 'go:invite', GREEN)] if await invites_on() else [],
-        [(T.B_SHARE, share['url'], None), (T.B_CONTACT, 'go:contact', None)],
+        [(T.B_SHARE, 'go:share', None), (T.B_CONTACT, 'go:contact', None)],
         [(T.B_NOTIFY_OFF, 'go:notify', RED) if state == MUTED else (T.B_NOTIFY_ON, 'go:notify', None)])
 
 
-share = {'url': 'https://t.me/', 'bot': ''}      # بيتظبط أول ما البوت يعرف يوزره
+share = {'bot': ''}      # بيتظبط أول ما البوت يعرف يوزره
+
+
+def share_screen(uid, invite=False):
+    """المشاركة في أي مكان. لينك الدعوة بيتحسب لصاحبه."""
+    ref = str(uid) if invite else ''
+    link = bot_link(ref)
+    text, address = quote(T.SHARE_TEXT), quote(link, safe='')
+    host = os.environ.get('RENDER_EXTERNAL_URL', '').rstrip('/')
+    rows = [[button(T.B_SHARE_WA, f"https://wa.me/?text={quote(T.SHARE_TEXT + chr(10) + link, safe='')}", GREEN),
+             button(T.B_SHARE_FB, f'https://www.facebook.com/sharer/sharer.php?u={address}', BLUE)],
+            [button(T.B_SHARE_TG, f'https://t.me/share/url?url={address}&text={text}', BLUE),
+             button(T.B_SHARE_X, f'https://x.com/intent/post?text={text}&url={address}', None)]]
+    if host.startswith('https://'):
+        rows.append([button(T.B_SHARE_ANY, f'{host}/share' + (f'?r={ref}' if ref else ''), GREEN)])
+    rows.append([InlineKeyboardButton(T.B_SHARE_COPY, copy_text=CopyTextButton(link))])
+    rows.append([button(T.B_BACK, 'go:invite' if invite else 'go:home', None)])
+    return (T.SHARE_INVITE if invite else T.SHARE).format(link=link), InlineKeyboardMarkup(rows)
 
 
 def sections():
@@ -1578,11 +1626,10 @@ async def invite_screen(uid):
     stats = await db(store.invite_stats, uid)
     if not stats or not await invites_on():
         return T.INVITE_OFF, home_key()
-    link = f"https://t.me/{share['bot']}?start=ref_{uid}"
+    link = bot_link(uid)
     waiting = T.INVITE_WAITING.format(amount=stats['waiting']) if stats['waiting'] else ''
-    send = f'https://t.me/share/url?url={quote(link)}&text={quote(T.SHARE_TEXT)}'
     return T.INVITE.format(**{**stats, 'waiting': waiting}, **invite_level(stats['good']), min=T.INVITE_MIN, link=link,
-                           balance=balance(stats)), home_key([(T.B_INVITE_SHARE, send, GREEN)], [(T.B_INVITE_CASH, 'i:cash', BLUE)])
+                           balance=balance(stats)), home_key([(T.B_INVITE_SHARE, 'go:sendref', GREEN)], [(T.B_INVITE_CASH, 'i:cash', BLUE)])
 
 
 async def on_invite(update: Update, context: Context):
@@ -1751,6 +1798,10 @@ async def on_go(update: Update, context: Context):
         await edit(message, *await home_screen(uid))
     elif page == 'invite':
         await edit(message, *await invite_screen(uid))
+    elif page == 'share':
+        await edit(message, *share_screen(uid))
+    elif page == 'sendref':
+        await edit(message, *(share_screen(uid, invite=True) if await invites_on() else await invite_screen(uid)))
     elif page == 'guide':
         await edit(message, T.WELCOME, back)
     elif page in ('dl', 'video', 'sound', 'photo', 'files'):
@@ -2384,7 +2435,6 @@ async def stay_awake():
 
 async def set_menu(app):
     share['bot'] = app.bot.username
-    share['url'] = (f"https://t.me/share/url?url={quote(f'https://t.me/{app.bot.username}')}&text={quote(T.SHARE_TEXT)}")
     await load_backup(app.bot)
     try:
         await app.bot.do_api_request('setMySettings', api_kwargs={'can_connect_to_business': True})
