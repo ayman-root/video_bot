@@ -1549,7 +1549,8 @@ def earned(count):
 
 
 def balance(stats):
-    return max(0, earned(stats['good']) - stats['paid'] - stats['waiting']) if stats else 0
+    """تمن الدعوات الجديدة بس، بسعر الشريحة اللي وصلها."""
+    return earned(stats['good']) - earned(stats['used']) if stats else 0
 
 
 def invite_level(good):
@@ -1588,8 +1589,9 @@ async def on_invite(update: Update, context: Context):
             await query.answer(T.INVITE_OFF, show_alert=True)
         elif stats['waiting']:
             await query.answer(T.INVITE_PENDING, show_alert=True)
-        elif amount < T.INVITE_MIN:
-            await query.answer(T.INVITE_FEW.format(min=T.INVITE_MIN, left=T.INVITE_MIN - amount), show_alert=True)
+        elif stats['new'] < T.INVITE_MIN:
+            await query.answer(T.INVITE_FEW.format(min=T.INVITE_MIN, new=stats['new'], left=T.INVITE_MIN - stats['new']),
+                               show_alert=True)
         else:
             await query.answer()
             context.user_data['wait'] = ('wallet',)
@@ -1619,11 +1621,11 @@ async def ask_cash(message, context):
     user, bot = message.from_user, context.bot
     stats = await db(store.invite_stats, user.id)
     amount = balance(stats)
-    if not OWNER or not stats or stats['waiting'] or amount < T.INVITE_MIN:
+    if not OWNER or not stats or stats['waiting'] or stats['new'] < T.INVITE_MIN:
         await step(message, *await invite_screen(user.id))
         return
     name = secrets.token_hex(6)
-    await asyncio.to_thread(store.ask_payout, name, user.id, amount)
+    await asyncio.to_thread(store.ask_payout, name, user.id, amount, stats['new'])
     try:
         await bot.send_message(OWNER, T.INVITE_REQUEST.format(
             **stats, amount=amount, name=html.escape(user.full_name), username=f'@{user.username}' if user.username else '',
@@ -1879,10 +1881,10 @@ async def admin_screen(bot):
     if force and not await can_check(bot):
         warning += T.ADMIN_NOT_IN_CHANNEL.format(channel=T.CHANNEL)
     personal_on = await db(store.get, 'pm', '1', default='') == '1' and await db(store.get, 'pm_link', default='')
-    counts, paid = await db(store.invite_totals, default=([], 0))
-    good = sum(counts)
+    people, paid, asked = await db(store.invite_totals, default=([], 0, 0))
+    good = sum(used + new for used, new in people)
     if good or paid:
-        warning = T.ADMIN_INVITES.format(good=good, paid=paid, owed=max(0, sum(map(earned, counts)) - paid)) + warning
+        warning = T.ADMIN_INVITES.format(good=good, paid=paid, owed=asked + sum(earned(used + new) - earned(used) for used, new in people)) + warning
     return T.ADMIN.format(warning=warning, **numbers), keyboard(
         [(T.B_USERS.format(count=numbers['users']), 'o:users:0', BLUE)],
         [(T.B_SEND, 'o:send', GREEN), (T.B_REFRESH, 'o:home', BLUE)],

@@ -44,10 +44,12 @@ class Store:
             self.con = sqlite3.connect(self.file, check_same_thread=False, isolation_level=None)
         for line in SCHEMA:
             self.con.execute(line)
-        try:         # النسخ القديمة ماكانش فيها مكان الملف
-            self.con.execute("ALTER TABLE vault_files ADD COLUMN place BIGINT NOT NULL DEFAULT 0")
-        except Exception:
-            pass
+        for column in ("vault_files ADD COLUMN place BIGINT NOT NULL DEFAULT 0",      # أعمدة ماكانتش في النسخ القديمة
+                       "invites ADD COLUMN pay TEXT NOT NULL DEFAULT ''"):
+            try:
+                self.con.execute("ALTER TABLE " + column)
+            except Exception:
+                pass
 
     def run(self, sql, *args):
         if self.url:
@@ -151,31 +153,40 @@ class Store:
         return rows[0][0] if rows else None
 
     def invite_stats(self, uid):
-        row = self.run("SELECT COUNT(*), COALESCE(SUM(CASE WHEN i.ok = 1 AND u.state <> 2 THEN 1 ELSE 0 END), 0),"
-                       " COALESCE(SUM(CASE WHEN i.day = ? THEN 1 ELSE 0 END), 0),"
-                       " COALESCE(SUM(CASE WHEN u.username = '' THEN 1 ELSE 0 END), 0)"
+        """used = دعوات اتسحبت خلاص، new = جديدة ولسه ما اتسحبتش."""
+        row = self.run("SELECT COUNT(*), COALESCE(SUM(CASE WHEN i.pay <> '' THEN 1 ELSE 0 END), 0),"
+                       " COALESCE(SUM(CASE WHEN i.pay = '' AND i.ok = 1 AND u.state <> 2 THEN 1 ELSE 0 END), 0),"
+                       " COALESCE(SUM(CASE WHEN i.pay = '' AND i.ok = 1 AND u.state <> 2 AND i.day = ? THEN 1 ELSE 0 END), 0),"
+                       " COALESCE(SUM(CASE WHEN i.pay = '' AND i.ok = 1 AND u.state <> 2 AND u.username = '' THEN 1 ELSE 0 END), 0)"
                        " FROM invites i JOIN users u ON u.id = i.uid WHERE i.by_uid = ?", today(), uid)[0]
         money = dict(self.run("SELECT state, SUM(amount) FROM payouts WHERE uid = ? GROUP BY state", uid))
-        joined, good, now, nameless = map(int, row)
+        joined, used, new, now, nameless = map(int, row)
         paid, waiting = int(money.get('paid') or 0), int(money.get('wait') or 0)
-        return {'joined': joined, 'good': good, 'today': now, 'nameless': nameless, 'paid': paid, 'waiting': waiting}
+        return {'joined': joined, 'used': used, 'new': new, 'good': used + new, 'today': now, 'nameless': nameless,
+                'paid': paid, 'waiting': waiting}
 
-    def ask_payout(self, name, uid, amount):
+    def ask_payout(self, name, uid, amount, count):
+        """يسجّل الطلب ويقفل دعواته، فما تتحسبش في أي سحب تاني."""
         self.run("INSERT INTO payouts (id, uid, amount, state, day) VALUES (?, ?, ?, 'wait', ?)", name, uid, amount, today())
+        self.run("UPDATE invites SET pay = ? WHERE uid IN (SELECT i.uid FROM invites i JOIN users u ON u.id = i.uid"
+                 " WHERE i.by_uid = ? AND i.pay = '' AND i.ok = 1 AND u.state <> 2 ORDER BY i.day, i.uid LIMIT ?)", name, uid, count)
 
     def end_payout(self, name, state):
-        """يرجّع (المستخدم, المبلغ) لو الطلب كان لسه مستني."""
+        """يرجّع (المستخدم, المبلغ) لو الطلب كان لسه مستني. الرفض بيرجّع الدعوات للرصيد."""
         rows = self.run("SELECT uid, amount FROM payouts WHERE id = ? AND state = 'wait'", name)
         if rows:
             self.run("UPDATE payouts SET state = ? WHERE id = ?", state, name)
+            if state != 'paid':
+                self.run("UPDATE invites SET pay = '' WHERE pay = ?", name)
         return rows[0] if rows else None
 
     def invite_totals(self):
-        """(عدد الدعوات المحسوبة لكل واحد, إجمالي اللي اتدفع)."""
-        good = self.run("SELECT COUNT(*) FROM invites i JOIN users u ON u.id = i.uid WHERE i.ok = 1 AND u.state <> 2"
-                        " GROUP BY i.by_uid")
-        paid = self.run("SELECT COALESCE(SUM(amount), 0) FROM payouts WHERE state = 'paid'")[0][0]
-        return [int(r[0]) for r in good], int(paid)
+        """([(اللي اتسحب, الجديد) لكل واحد], إجمالي المدفوع, إجمالي طلبات السحب المستنية)."""
+        people = self.run("SELECT SUM(CASE WHEN i.pay <> '' THEN 1 ELSE 0 END),"
+                          " SUM(CASE WHEN i.pay = '' AND i.ok = 1 AND u.state <> 2 THEN 1 ELSE 0 END)"
+                          " FROM invites i JOIN users u ON u.id = i.uid GROUP BY i.by_uid")
+        money = dict(self.run("SELECT state, SUM(amount) FROM payouts GROUP BY state"))
+        return [(int(a), int(b)) for a, b in people], int(money.get('paid') or 0), int(money.get('wait') or 0)
 
     # ---------- الخزنة (كل حاجة هنا متشفّرة) ----------
     def vault_lock(self, uid):
