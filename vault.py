@@ -61,6 +61,13 @@ def phone_mark(uid, number):
     return hmac.new(_server('phone', uid), number.encode(), hashlib.sha256).hexdigest()
 
 
+def word_mark(uid, word):
+    """بصمة كلمة الأمان. الحروف المتشابهة والمسافات مش بتفرق."""
+    word = re.sub(r'[\u064b-\u0652\u0640\s]', '', word.lower())
+    word = word.translate(str.maketrans('أإآةى', 'اااهي'))
+    return hashlib.scrypt(word.encode(), salt=_server('word', uid), n=2 ** 14, r=8, p=1, dklen=32).hex()
+
+
 def same(one, two):
     return hmac.compare_digest(one.encode(), two.encode())
 

@@ -166,6 +166,18 @@ async def remove(message):
         pass
 
 
+async def used(bot, uid):
+    """عملية ناجحة: تتحسب للمستخدم، وأول مرة تتحسب كمان للي دعاه."""
+    await db(store.count, uid)
+    by = await db(store.confirm_invite, uid)
+    if by and await invites_on():
+        try:
+            await bot.send_message(by, T.INVITE_GOOD.format(balance=balance(await db(store.invite_stats, by, default={}))),
+                                   disable_notification=True)
+        except TelegramError:
+            pass
+
+
 def home_key(*rows):
     return keyboard(*rows, [(T.B_HOME, 'go:home')])
 
@@ -216,11 +228,12 @@ async def home_screen(uid):
     return T.HOME, keyboard(
         [(T.B_DOWNLOAD, 'go:dl')], *sections(),
         [(T.B_PHONE, 'go:phone'), (T.B_QR, 'go:qr')], [(T.B_CALC, 'go:calc'), (T.B_GUIDE, 'go:guide')],
+        [(T.B_INVITE, 'go:invite', GREEN)] if await invites_on() else [],
         [(T.B_SHARE, share['url'], None), (T.B_CONTACT, 'go:contact', None)],
         [(T.B_NOTIFY_OFF, 'go:notify', RED) if state == MUTED else (T.B_NOTIFY_ON, 'go:notify', None)])
 
 
-share = {'url': 'https://t.me/'}      # بيتظبط أول ما البوت يعرف يوزره
+share = {'url': 'https://t.me/', 'bot': ''}      # بيتظبط أول ما البوت يعرف يوزره
 
 
 def sections():
@@ -404,7 +417,7 @@ async def on_text(update: Update, context: Context):
         await store_file(message, context.bot)
         return
     wait = context.user_data.get('wait') if private else None
-    if wait and wait[0] in ('calc', 'pin', 'reset', 'code') and not re.search(r'https?://', text):
+    if wait and wait[0] in ('calc', 'pin', 'reset', 'code', 'word', 'newword') and not re.search(r'https?://', text):
         await on_calc(message, context, wait, text)
         return
     if wait and wait[0] == 'send' and uid == OWNER:
@@ -412,6 +425,9 @@ async def on_text(update: Update, context: Context):
         return
     if wait and wait[0] in ('contact', 'reply'):
         await pass_message(message, context, wait)
+        return
+    if wait and wait[0] == 'wallet' and message.text:
+        await ask_cash(message, context)
         return
     if wait and wait[0] == 'who' and uid == OWNER:
         person = await db(store.person, text)
@@ -618,7 +634,7 @@ async def download(query, context, mode, key, status):
             try:
                 async with slots:
                     await deliver(bot, chat_id, uid, url, mode, status, part)
-                await db(store.count, uid)
+                await used(bot, uid)
             except Exception as error:
                 log.warning("فشل التحميل: %s: %s", type(error).__name__, str(error)[:300])
                 errors.append((f'{number}. ' if part else '') + media.explain(error))
@@ -748,7 +764,7 @@ async def run_tool(bot, chat_id, uid, status, video, name, value=None):
                             await bot.send_video(chat_id, f, caption=caption, width=width, height=height,
                                                  supports_streaming=True, **common,
                                                  reply_markup=None if name == 'split' else under_video())
-        await db(store.count, uid)
+        await used(bot, uid)
         await finish(status)
     except media.Problem as error:
         await edit(status, str(error), menu_for(status))
@@ -882,7 +898,7 @@ async def on_photo_tool(update: Update, context: Context):
                     else:
                         text = await asyncio.to_thread(media.read_qr, source)
                     if await send_long(bot, status.chat.id, T.OCR_HEAD if name == 'ocr' else T.QR_FOUND, text, status):
-                        await db(store.count, uid)
+                        await used(bot, uid)
                         return
                 else:
                     context.user_data.pop('pdf', None)
@@ -893,7 +909,7 @@ async def on_photo_tool(update: Update, context: Context):
                     with open(out, 'rb') as f:
                         await bot.send_document(status.chat.id, f, filename='images.pdf', write_timeout=180, reply_markup=home_key(),
                                                 caption=T.PDF_READY.format(count=len(pdf['files'])))
-        await db(store.count, uid)
+        await used(bot, uid)
         await remove(status)
     except media.Problem as error:
         await edit(status, str(error), menu_for(status))
@@ -1016,7 +1032,7 @@ async def run_doc(bot, chat_id, uid, status, files, name, value=None):
                     with open(result, 'rb') as f:
                         await bot.send_document(chat_id, f, filename=stem + os.path.splitext(result)[1], caption=note, reply_markup=home_key(),
                                                 read_timeout=120, write_timeout=180)
-        await db(store.count, uid)
+        await used(bot, uid)
         await remove(status)
     except media.Problem as error:
         await edit(status, str(error), menu_for(status))
@@ -1048,6 +1064,12 @@ async def on_calc(message, context, wait, text):
         return
     if wait[0] == 'code':
         await reset_code(message, context, typed)
+        return
+    if wait[0] == 'word':
+        await reset_word(message, context, text)
+        return
+    if wait[0] == 'newword':
+        await new_word(message, context, wait[1], text)
         return
     if lock and text.strip() in T.VAULT_WORDS:
         await step(message, T.VAULT_HAVE, home_key())
@@ -1148,9 +1170,8 @@ async def contact_shared(update: Update, context: Context):
     if wait == ('reset',):
         await reset_shared(bot, uid, context, number)
         return
-    await asyncio.to_thread(store.set_rescue, uid, vault.keep_spare(uid, session['key']), vault.phone_mark(uid, number))
-    await save_backup(bot)
-    await edit(session['menu'], *await vault_screen(uid, T.RESCUE_DONE))
+    context.user_data['wait'] = ('newword', vault.phone_mark(uid, number))
+    await edit(session['menu'], T.WORD_NEW, keyboard([(T.B_BACK, 'v:home', None)]))
 
 
 async def start_reset(message, context):
@@ -1175,12 +1196,55 @@ async def reset_shared(bot, uid, context, number):
         await panel(bot, uid, T.RESET_MANY if row else T.RESET_NONE, home_key())
         return
     reset_tries[uid] = recent + [time.time()]
-    if not vault.same(vault.phone_mark(uid, number), row[1]):
+    number_mark, _, word = row[1].partition('|')
+    if not vault.same(vault.phone_mark(uid, number), number_mark):
         await panel(bot, uid, T.RESET_BAD, home_key())
         return
-    if not T.RESET_HOURS:
-        await panel(bot, uid, *new_code(uid, context))
+    context.user_data['number_ok'] = time.time()
+    if word:
+        context.user_data['wait'] = ('word',)
+        await panel(bot, uid, T.RESET_WORD, home_key([(T.B_WORD_FORGOT, 'r:late', None)]))
         return
+    await reset_later(bot, uid)          # فعّل الاسترجاع قبل كلمة الأمان
+
+
+async def new_word(message, context, number_mark, text):
+    """آخر خطوة في تفعيل الاسترجاع."""
+    uid = message.from_user.id
+    session = open_vaults.get(uid)
+    if not session:
+        context.user_data.pop('wait', None)
+        await step(message, *await home_screen(uid))
+        return
+    await remove(message)
+    if len(re.sub(r'\s', '', text)) < 4:
+        await edit(session['menu'], T.WORD_SHORT, keyboard([(T.B_BACK, 'v:home', None)]))
+        return
+    context.user_data.pop('wait', None)
+    word = await asyncio.to_thread(vault.word_mark, uid, text[:100])
+    await asyncio.to_thread(store.set_rescue, uid, vault.keep_spare(uid, session['key']), f'{number_mark}|{word}')
+    await save_backup(context.bot)
+    session['time'] = time.time()
+    await edit(session['menu'], *await vault_screen(uid, T.RESCUE_DONE))
+
+
+async def reset_word(message, context, text):
+    uid = message.from_user.id
+    row = await db(store.rescue, uid)
+    recent = [t for t in reset_tries.get(uid, []) if time.time() - t < 86400]
+    if not row or len(recent) >= 5:
+        context.user_data.pop('wait', None)
+        await step(message, T.RESET_MANY if row else T.RESET_NONE, home_key())
+        return
+    reset_tries[uid] = recent + [time.time()]
+    if not vault.same(await asyncio.to_thread(vault.word_mark, uid, text[:100]), row[1].partition('|')[2]):
+        await step(message, T.RESET_WORD_BAD, home_key([(T.B_WORD_FORGOT, 'r:late', None)]))
+        return
+    await step(message, *new_code(uid, context))
+
+
+async def reset_later(bot, uid):
+    """من غير كلمة الأمان: مهلة، عشان صاحب الخزنة يلحق يلغي لو مش هو."""
     await asyncio.to_thread(store.set_reset, uid, int(time.time() + T.RESET_HOURS * 3600))
     await save_backup(bot)
     await panel(bot, uid, T.RESET_WAIT.format(hours=T.RESET_HOURS), home_key([(T.B_RESET_CANCEL, 'r:cancel', RED)]))
@@ -1221,6 +1285,9 @@ async def on_reset(update: Update, context: Context):
         await save_backup(context.bot)
         context.user_data.pop('wait', None)
         await edit(query.message, T.RESET_STOPPED, home_key())
+    elif page == 'late' and row and time.time() - context.user_data.pop('number_ok', 0) < 900:
+        context.user_data.pop('wait', None)
+        await reset_later(context.bot, uid)
     elif page == 'code' and row and 0 < row[2] <= time.time():
         await edit(query.message, *new_code(uid, context))
     else:
@@ -1464,6 +1531,88 @@ async def on_vault(update: Update, context: Context):
                 session['shown'].remove(query.message.message_id)
 
 
+# ---------- الدعوات ----------
+async def invites_on():
+    return await db(store.get, 'invites', default='') == '1'
+
+
+def balance(stats):
+    return max(0, stats['good'] * T.INVITE_PRICE - stats['paid'] - stats['waiting']) if stats else 0
+
+
+async def invite_screen(uid):
+    stats = await db(store.invite_stats, uid)
+    if not stats or not await invites_on():
+        return T.INVITE_OFF, home_key()
+    link = f"https://t.me/{share['bot']}?start=ref_{uid}"
+    waiting = T.INVITE_WAITING.format(amount=stats['waiting']) if stats['waiting'] else ''
+    send = f'https://t.me/share/url?url={quote(link)}&text={quote(T.SHARE_TEXT)}'
+    return T.INVITE.format(**{**stats, 'waiting': waiting}, price=T.INVITE_PRICE, min=T.INVITE_MIN, link=link,
+                           balance=balance(stats)), home_key([(T.B_INVITE_SHARE, send, GREEN)], [(T.B_INVITE_CASH, 'i:cash', BLUE)])
+
+
+async def on_invite(update: Update, context: Context):
+    query = update.callback_query
+    uid, bot = query.from_user.id, context.bot
+    _, page, *rest = query.data.split(':')
+    if page == 'cash':
+        stats = await db(store.invite_stats, uid)
+        amount = balance(stats)
+        if not stats or not await invites_on():
+            await query.answer(T.INVITE_OFF, show_alert=True)
+        elif stats['waiting']:
+            await query.answer(T.INVITE_PENDING, show_alert=True)
+        elif amount < T.INVITE_MIN * T.INVITE_PRICE:
+            left = -(-(T.INVITE_MIN * T.INVITE_PRICE - amount) // T.INVITE_PRICE)
+            await query.answer(T.INVITE_FEW.format(min=T.INVITE_MIN, left=left), show_alert=True)
+        else:
+            await query.answer()
+            context.user_data['wait'] = ('wallet',)
+            await edit(query.message, T.INVITE_WALLET.format(amount=amount), keyboard([(T.B_BACK, 'go:invite', None)]))
+        return
+    await query.answer()
+    if not OWNER or uid != OWNER or page not in ('paid', 'no'):
+        return
+    row = await asyncio.to_thread(store.end_payout, rest[0], 'paid' if page == 'paid' else 'no')
+    try:
+        await query.message.edit_reply_markup(None)
+    except TelegramError:
+        pass
+    if not row:
+        return
+    await save_backup(bot)
+    await query.message.reply_text((T.INVITE_CLOSED_PAID if page == 'paid' else T.INVITE_CLOSED_NO).format(amount=row[1]))
+    try:
+        await bot.send_message(row[0], (T.INVITE_PAID if page == 'paid' else T.INVITE_REFUSED).format(amount=row[1]))
+    except TelegramError as error:
+        log.warning("إشعار السحب: %s", error)
+
+
+async def ask_cash(message, context):
+    """رقم المحفظة يوصل للمالك، والتحويل بيعمله بنفسه."""
+    context.user_data.pop('wait', None)
+    user, bot = message.from_user, context.bot
+    stats = await db(store.invite_stats, user.id)
+    amount = balance(stats)
+    if not OWNER or not stats or stats['waiting'] or amount < T.INVITE_MIN * T.INVITE_PRICE:
+        await step(message, *await invite_screen(user.id))
+        return
+    name = secrets.token_hex(6)
+    await asyncio.to_thread(store.ask_payout, name, user.id, amount)
+    try:
+        await bot.send_message(OWNER, T.INVITE_REQUEST.format(
+            **stats, amount=amount, name=html.escape(user.full_name), username=f'@{user.username}' if user.username else '',
+            id=user.id, wallet=html.escape(message.text[:120])), reply_markup=keyboard(
+            [(T.B_PAID, f'i:paid:{name}', GREEN), (T.B_REFUSE, f'i:no:{name}', RED)]))
+    except TelegramError as error:
+        log.warning("طلب السحب: %s", error)
+        await asyncio.to_thread(store.end_payout, name, 'no')
+        await step(message, T.TOOL_FAILED, home_key())
+        return
+    await save_backup(bot)
+    await step(message, T.INVITE_ASKED.format(amount=amount), home_key())
+
+
 # ---------- التنقل ----------
 async def on_go(update: Update, context: Context):
     query = update.callback_query
@@ -1499,6 +1648,8 @@ async def on_go(update: Update, context: Context):
         context.user_data.pop('pdf', None)
         context.user_data.pop('merge', None)
         await edit(message, *await home_screen(uid))
+    elif page == 'invite':
+        await edit(message, *await invite_screen(uid))
     elif page == 'guide':
         await edit(message, T.WELCOME, back)
     elif page in ('dl', 'video', 'sound', 'photo', 'files'):
@@ -1666,13 +1817,16 @@ async def track(update: Update, context: Context):
     if not (update.message or query):
         return
     if query and chat.type == 'private' and query.message and query.message.text and not (query.data or '').startswith(
-            ('go:mute', 'go:contact_new', 'o:reply', 'v:del')):
+            ('go:mute', 'go:contact_new', 'o:reply', 'v:del', 'i:paid', 'i:no')):
         old = panels.get(user.id)
         panels[user.id] = query.message
         if old and old.message_id != query.message.message_id:
             await remove(old)
     if not user or user.is_bot or not chat or chat.type != 'private':
         return
+    started = re.fullmatch(r'/start ref_(\d{1,16})', (update.message.text or '') if update.message else '')
+    if started and user.id != OWNER and await invites_on():      # قبل التسجيل، عشان نعرف إنه جديد فعلًا
+        await db(store.invite, user.id, int(started[1]))
     data = (today(), user.full_name[:80], user.username or '')
     if known.get(user.id) != data and await db(store.seen, user.id, *data[1:], default=False) is not False:
         if len(known) > 20000:
@@ -1700,9 +1854,13 @@ async def admin_screen(bot):
     if force and not await can_check(bot):
         warning += T.ADMIN_NOT_IN_CHANNEL.format(channel=T.CHANNEL)
     personal_on = await db(store.get, 'pm', '1', default='') == '1' and await db(store.get, 'pm_link', default='')
+    good, paid = await db(store.invite_totals, default=(0, 0))
+    if good or paid:
+        warning = T.ADMIN_INVITES.format(good=good, paid=paid, owed=max(0, good * T.INVITE_PRICE - paid)) + warning
     return T.ADMIN.format(warning=warning, **numbers), keyboard(
         [(T.B_USERS.format(count=numbers['users']), 'o:users:0', BLUE)],
         [(T.B_SEND, 'o:send', GREEN), (T.B_REFRESH, 'o:home', BLUE)],
+        [(T.B_INV_ON, 'o:invites', GREEN) if await invites_on() else (T.B_INV_OFF, 'o:invites', RED)],
         [(T.B_FORCE_ON, 'o:force', GREEN) if force else (T.B_FORCE_OFF, 'o:force', RED)],
         [(T.B_PM_ON, 'o:pm', GREEN) if personal_on else (T.B_PM_OFF, 'o:pm', RED)],
         [(T.B_DEL_ON, 'o:pmdel', GREEN) if await db(store.get, 'pm_delete', '1', default='') == '1' else
@@ -1818,6 +1976,8 @@ async def on_admin(update: Update, context: Context):
             await edit(message, T.PM_HOW.format(bot=context.bot.username), keyboard([(T.B_BACK, 'o:home')]))
             return
         await db(store.put, 'pm', '' if await db(store.get, 'pm', '1', default='') == '1' else '1')
+    if page == 'invites':
+        await db(store.put, 'invites', '' if await invites_on() else '1')
     if page == 'pmdel':
         await db(store.put, 'pm_delete', '' if await db(store.get, 'pm_delete', '1', default='') == '1' else '1')
     if page == 'force':
@@ -1992,6 +2152,7 @@ async def stay_awake():
 
 
 async def set_menu(app):
+    share['bot'] = app.bot.username
     share['url'] = (f"https://t.me/share/url?url={quote(f'https://t.me/{app.bot.username}')}&text={quote(T.SHARE_TEXT)}")
     await load_backup(app.bot)
     try:
@@ -2026,7 +2187,7 @@ def build():
     files = filters.AUDIO | filters.VOICE | filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.VIDEO_NOTE | filters.Document.ALL
     app.add_handler(MessageHandler(new & private & files & ~filters.CaptionRegex(r'https?://'), on_media))
     app.add_handler(MessageHandler(new & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_text))
-    for pattern, handler in ((r'^d:[hmlac]:', on_download), (r'^(a:|v:(tools|back)$)', on_under_video), (r'^v:', on_vault), (r'^r:', on_reset), (r'^[ts]:', on_tool),
+    for pattern, handler in ((r'^d:[hmlac]:', on_download), (r'^(a:|v:(tools|back)$)', on_under_video), (r'^v:', on_vault), (r'^r:', on_reset), (r'^i:', on_invite), (r'^[ts]:', on_tool),
                              (r'^p:', on_photo_tool), (r'^f:', on_doc), (r'^go:', on_go), (r'^o:', on_admin), (r'', on_old)):
         app.add_handler(CallbackQueryHandler(handler, pattern=pattern))
     app.add_error_handler(on_error)

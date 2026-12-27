@@ -16,6 +16,10 @@ SCHEMA = (
     " message_id BIGINT NOT NULL, added TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS vault_rescue (uid BIGINT PRIMARY KEY, spare TEXT NOT NULL, phone TEXT NOT NULL,"
     " ready_at BIGINT NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS invites (uid BIGINT PRIMARY KEY, by_uid BIGINT NOT NULL, day TEXT NOT NULL,"
+    " ok INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS payouts (id TEXT PRIMARY KEY, uid BIGINT NOT NULL, amount INTEGER NOT NULL,"
+    " state TEXT NOT NULL, day TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
 )
 ON, MUTED, BLOCKED = 0, 1, 2
@@ -132,6 +136,44 @@ class Store:
         rows = self.run(fields + "id = ?", int(who)) if who.isdecimal() and len(who) < 18 else \
             self.run(fields + "username <> '' AND LOWER(username) = ?", who.lstrip('@').lower())
         return dict(zip(('id', 'name', 'username', 'joined', 'last_day', 'total', 'state'), rows[0])) if rows else None
+
+    # ---------- الدعوات ----------
+    def invite(self, uid, by):
+        """يسجّل الدعوة لو المدعو جديد فعلًا واللي دعاه مستخدم حقيقي."""
+        if uid != by and not self.person(uid) and self.person(by):
+            self.run("INSERT INTO invites (uid, by_uid, day) VALUES (?, ?, ?) ON CONFLICT (uid) DO NOTHING", uid, by, today())
+
+    def confirm_invite(self, uid):
+        """المدعو استخدم البوت فعلًا. يرجّع رقم اللي دعاه أول مرة بس."""
+        rows = self.run("SELECT by_uid FROM invites WHERE uid = ? AND ok = 0", uid)
+        if rows:
+            self.run("UPDATE invites SET ok = 1 WHERE uid = ?", uid)
+        return rows[0][0] if rows else None
+
+    def invite_stats(self, uid):
+        row = self.run("SELECT COUNT(*), COALESCE(SUM(CASE WHEN i.ok = 1 AND u.state <> 2 THEN 1 ELSE 0 END), 0),"
+                       " COALESCE(SUM(CASE WHEN i.day = ? THEN 1 ELSE 0 END), 0),"
+                       " COALESCE(SUM(CASE WHEN u.username = '' THEN 1 ELSE 0 END), 0)"
+                       " FROM invites i JOIN users u ON u.id = i.uid WHERE i.by_uid = ?", today(), uid)[0]
+        money = dict(self.run("SELECT state, SUM(amount) FROM payouts WHERE uid = ? GROUP BY state", uid))
+        joined, good, now, nameless = map(int, row)
+        paid, waiting = int(money.get('paid') or 0), int(money.get('wait') or 0)
+        return {'joined': joined, 'good': good, 'today': now, 'nameless': nameless, 'paid': paid, 'waiting': waiting}
+
+    def ask_payout(self, name, uid, amount):
+        self.run("INSERT INTO payouts (id, uid, amount, state, day) VALUES (?, ?, ?, 'wait', ?)", name, uid, amount, today())
+
+    def end_payout(self, name, state):
+        """يرجّع (المستخدم, المبلغ) لو الطلب كان لسه مستني."""
+        rows = self.run("SELECT uid, amount FROM payouts WHERE id = ? AND state = 'wait'", name)
+        if rows:
+            self.run("UPDATE payouts SET state = ? WHERE id = ?", state, name)
+        return rows[0] if rows else None
+
+    def invite_totals(self):
+        good = self.run("SELECT COUNT(*) FROM invites i JOIN users u ON u.id = i.uid WHERE i.ok = 1 AND u.state <> 2")[0][0]
+        paid = self.run("SELECT COALESCE(SUM(amount), 0) FROM payouts WHERE state = 'paid'")[0][0]
+        return int(good), int(paid)
 
     # ---------- الخزنة (كل حاجة هنا متشفّرة) ----------
     def vault_lock(self, uid):
