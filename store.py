@@ -171,9 +171,11 @@ class Store:
         return rows[0] if rows else None
 
     def invite_totals(self):
-        good = self.run("SELECT COUNT(*) FROM invites i JOIN users u ON u.id = i.uid WHERE i.ok = 1 AND u.state <> 2")[0][0]
+        """(عدد الدعوات المحسوبة لكل واحد, إجمالي اللي اتدفع)."""
+        good = self.run("SELECT COUNT(*) FROM invites i JOIN users u ON u.id = i.uid WHERE i.ok = 1 AND u.state <> 2"
+                        " GROUP BY i.by_uid")
         paid = self.run("SELECT COALESCE(SUM(amount), 0) FROM payouts WHERE state = 'paid'")[0][0]
-        return int(good), int(paid)
+        return [int(r[0]) for r in good], int(paid)
 
     # ---------- الخزنة (كل حاجة هنا متشفّرة) ----------
     def vault_lock(self, uid):

@@ -1536,8 +1536,34 @@ async def invites_on():
     return await db(store.get, 'invites', default='') == '1'
 
 
+def price_of(number):
+    """سعر الدعوة رقم كذا: كل شريحة أغلى من اللي قبلها بجنيه."""
+    price = (number - 1) // T.INVITE_STEP + 1
+    return min(price, T.INVITE_TOP) if T.INVITE_TOP else price
+
+
+def earned(count):
+    """كل دعوة بسعر شريحتها، والقديم سعره ما بيتغيرش."""
+    full, rest = divmod(count, T.INVITE_STEP)
+    return sum(T.INVITE_STEP * price_of(level * T.INVITE_STEP + 1) for level in range(full)) + rest * price_of(count or 1)
+
+
 def balance(stats):
-    return max(0, stats['good'] * T.INVITE_PRICE - stats['paid'] - stats['waiting']) if stats else 0
+    return max(0, earned(stats['good']) - stats['paid'] - stats['waiting']) if stats else 0
+
+
+def invite_level(good):
+    """المستوى الحالي وشريط التقدم وجدول الأسعار."""
+    done, now, later = good % T.INVITE_STEP, price_of(good + 1), price_of(good + T.INVITE_STEP + 1)
+    full = done * 10 // T.INVITE_STEP
+    shown = T.INVITE_TOP or 3
+    lines = [T.INVITE_LINE.format(first=n * T.INVITE_STEP + 1, last=(n + 1) * T.INVITE_STEP, price=n + 1)
+             for n in range(shown - 1 if T.INVITE_TOP else shown)]
+    lines.append(T.INVITE_LINE_TOP.format(first=(shown - 1) * T.INVITE_STEP + 1, price=shown) if T.INVITE_TOP
+                 else T.INVITE_LINE_MORE.format(step=T.INVITE_STEP))
+    return {'level': now, 'price': now, 'prices': '\n'.join(lines),
+            'bar': '▰' * full + '▱' * (10 - full) + f'  {done}/{T.INVITE_STEP}' if later > now else '▰' * 10,
+            'next': T.INVITE_NEXT.format(left=T.INVITE_STEP - done, price=later) if later > now else T.INVITE_TOPPED}
 
 
 async def invite_screen(uid):
@@ -1547,7 +1573,7 @@ async def invite_screen(uid):
     link = f"https://t.me/{share['bot']}?start=ref_{uid}"
     waiting = T.INVITE_WAITING.format(amount=stats['waiting']) if stats['waiting'] else ''
     send = f'https://t.me/share/url?url={quote(link)}&text={quote(T.SHARE_TEXT)}'
-    return T.INVITE.format(**{**stats, 'waiting': waiting}, price=T.INVITE_PRICE, min=T.INVITE_MIN, link=link,
+    return T.INVITE.format(**{**stats, 'waiting': waiting}, **invite_level(stats['good']), min=T.INVITE_MIN, link=link,
                            balance=balance(stats)), home_key([(T.B_INVITE_SHARE, send, GREEN)], [(T.B_INVITE_CASH, 'i:cash', BLUE)])
 
 
@@ -1562,9 +1588,8 @@ async def on_invite(update: Update, context: Context):
             await query.answer(T.INVITE_OFF, show_alert=True)
         elif stats['waiting']:
             await query.answer(T.INVITE_PENDING, show_alert=True)
-        elif amount < T.INVITE_MIN * T.INVITE_PRICE:
-            left = -(-(T.INVITE_MIN * T.INVITE_PRICE - amount) // T.INVITE_PRICE)
-            await query.answer(T.INVITE_FEW.format(min=T.INVITE_MIN, left=left), show_alert=True)
+        elif amount < T.INVITE_MIN:
+            await query.answer(T.INVITE_FEW.format(min=T.INVITE_MIN, left=T.INVITE_MIN - amount), show_alert=True)
         else:
             await query.answer()
             context.user_data['wait'] = ('wallet',)
@@ -1594,7 +1619,7 @@ async def ask_cash(message, context):
     user, bot = message.from_user, context.bot
     stats = await db(store.invite_stats, user.id)
     amount = balance(stats)
-    if not OWNER or not stats or stats['waiting'] or amount < T.INVITE_MIN * T.INVITE_PRICE:
+    if not OWNER or not stats or stats['waiting'] or amount < T.INVITE_MIN:
         await step(message, *await invite_screen(user.id))
         return
     name = secrets.token_hex(6)
@@ -1854,9 +1879,10 @@ async def admin_screen(bot):
     if force and not await can_check(bot):
         warning += T.ADMIN_NOT_IN_CHANNEL.format(channel=T.CHANNEL)
     personal_on = await db(store.get, 'pm', '1', default='') == '1' and await db(store.get, 'pm_link', default='')
-    good, paid = await db(store.invite_totals, default=(0, 0))
+    counts, paid = await db(store.invite_totals, default=([], 0))
+    good = sum(counts)
     if good or paid:
-        warning = T.ADMIN_INVITES.format(good=good, paid=paid, owed=max(0, good * T.INVITE_PRICE - paid)) + warning
+        warning = T.ADMIN_INVITES.format(good=good, paid=paid, owed=max(0, sum(map(earned, counts)) - paid)) + warning
     return T.ADMIN.format(warning=warning, **numbers), keyboard(
         [(T.B_USERS.format(count=numbers['users']), 'o:users:0', BLUE)],
         [(T.B_SEND, 'o:send', GREEN), (T.B_REFRESH, 'o:home', BLUE)],
