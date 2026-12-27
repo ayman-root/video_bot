@@ -824,6 +824,9 @@ async def pass_message(message, context, wait):
     if len(contacts) > 5000:
         contacts.clear()
     try:
+        if await relay(bot, message):          # في الخانة من غير إشعار. الأنواع اللي ما بتتحفظش تروح للشات زي الأول
+            await panel(bot, user.id, T.CONTACT_SENT, home_key(), fresh=True)
+            return
         await bot.send_message(OWNER, T.CONTACT_NEW.format(
             name=html.escape(user.full_name), username=f'@{user.username}' if user.username else '', id=user.id))
         await bot.copy_message(OWNER, message.chat_id, message.message_id,
@@ -1994,11 +1997,13 @@ async def mail_screen(uid, page=0):
             keys.append((f'{number}. {label_}', f'o:open:{key}', BLUE))
     await db(store.read_mails, [row[0] for row in rows if not row[6]])
     name, username = rows[0][1], rows[0][2]
+    person = await db(store.person, uid)
+    reply = [(T.B_REPLY, f'o:reply:{uid}', GREEN)] if person and person['state'] != BLOCKED else []
     text = T.MAILS.format(name=html.escape(name or T.NO_NAME), id=uid, count=count, lines='\n'.join(lines),
                           username=f'@{html.escape(username)}' if username else T.NO_USERNAME)
     return text, keyboard(*[keys[n:n + 2] for n in range(0, len(keys), 2)],
-                          turn_keys(start // MAILS_PAGE, count, MAILS_PAGE, f'o:mail:{uid}:{{}}'),
-                          ([(T.B_PM_OPEN, f'https://t.me/{username}', GREEN)] if username else []) + [
+                          turn_keys(start // MAILS_PAGE, count, MAILS_PAGE, f'o:mail:{uid}:{{}}'), reply,
+                          ([(T.B_PM_OPEN, f'https://t.me/{username}', BLUE)] if username else []) + [
                               (T.B_MAIL_DROP, f'o:drop:{uid}', RED)], [(T.B_BACK, 'o:inbox:0', None)])
 
 
