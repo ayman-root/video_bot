@@ -1,7 +1,8 @@
 """بوت تحميل الفيديوهات والأدوات.
 
 texts.py   كل الكلام والزراير والإعدادات (ده اللي بتعدله)
-media.py   التحميل والتحويل
+media.py   التحميل وأدوات الفيديو والصور
+docs.py    أدوات Word وPDF
 store.py   المستخدمين والإحصائيات
 """
 import asyncio
@@ -12,19 +13,19 @@ import os
 import re
 import secrets
 import subprocess
-import tempfile
 import threading
 from collections import OrderedDict
 
 import segno
 from flask import Flask
-from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions,
-                      ReplyParameters, Update)
+from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
+                      LinkPreviewOptions, ReplyParameters, Update)
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes, Defaults,
                           MessageHandler, filters)
 
+import docs
 import media
 import texts as T
 from store import BLOCKED, MUTED, ON, Store
@@ -45,6 +46,7 @@ app_flask = Flask(__name__)
 links = OrderedDict()          # الروابط المستنية اختيار الصيغة
 busy = set()
 slots = asyncio.Semaphore(2)   # عمليتين في نفس الوقت بس، السيرفر المجاني ضعيف
+office = asyncio.Lock()          # تحويل ملف واحد في المرة، عشان الرام
 tasks = set()
 
 
@@ -230,6 +232,15 @@ async def on_text(update: Update, context: Context):
         status = await message.reply_text(T.WORKING)
         await run_tool(context.bot, message.chat_id, uid, status, wait[1], 'trim', times)
         return
+    if wait and wait[0] == 'pages' and not re.search(r'https?://', text):
+        pages = docs.parse_pages(text)
+        if not pages:
+            await message.reply_text(T.PAGES_BAD)
+            return
+        context.user_data.pop('wait')
+        status = await message.reply_text(T.WORKING)
+        await run_doc(context.bot, message.chat_id, uid, status, [wait[1]], 'pages', pages)
+        return
     urls = list(dict.fromkeys(re.findall(r'https?://[^\s<>"]+', text)))
     if not urls:
         if private:
@@ -286,12 +297,23 @@ async def on_media(update: Update, context: Context):
                 [(T.B_STICKER, 'p:sticker'), (T.B_TO_PDF, 'p:pdf')]))
     elif video_of(message):
         await message.reply_text(T.TOOLS, reply_markup=tools_menu(), **reply)
+    elif not docs.READY:
+        await message.reply_text(T.DOC_OFF)
+    elif kind_of(message.document) == '.pdf':
+        if context.user_data.get('merge'):
+            await collect_pdf(message, context)
+        else:
+            await message.reply_text(T.DOC_PDF, reply_markup=pdf_menu(), **reply)
+    elif kind_of(message.document):
+        await message.reply_text(T.DOC_OFFICE, reply_markup=keyboard([(T.B_MAKE_PDF, 'f:topdf')]), **reply)
+    else:
+        await message.reply_text(T.DOC_UNKNOWN)
 
 
 # ---------- التحميل ----------
 async def deliver(bot, chat_id, uid, url, mode, status, part):
     job = Job()
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+    with media.workspace() as folder:
         def work():
             media.check_public(url)
             path, info = media.get_audio(url, folder, job) if mode == 'a' else media.get_video(url, folder, job, mode)
@@ -417,7 +439,7 @@ async def run_tool(bot, chat_id, uid, status, video, name, value=None):
             await edit(status, *stop)
             return
         async with slots:
-            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            with media.workspace() as folder:
                 source = os.path.join(folder, 'source')
                 await (await bot.get_file(video.file_id)).download_to_drive(source, read_timeout=120)
                 job = {
@@ -513,7 +535,7 @@ async def on_photo_tool(update: Update, context: Context):
             return
         await edit(status, T.WORKING)
         async with slots:
-            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            with media.workspace() as folder:
                 source = os.path.join(folder, 'image')
                 if name == 'sticker':
                     await (await bot.get_file(photo.file_id)).download_to_drive(source)
@@ -534,6 +556,129 @@ async def on_photo_tool(update: Update, context: Context):
     except Exception as error:
         log.warning("أداة الصور: %s: %s", type(error).__name__, str(error)[:300])
         await edit(status, T.TOOL_FAILED)
+    finally:
+        busy.discard(uid)
+
+
+# ---------- الملفات ----------
+def pdf_menu():
+    return keyboard([(T.B_WORD, 'f:word'), (T.B_TEXT, 'f:text')], [(T.B_IMAGES, 'f:images'), (T.B_COMPRESS, 'f:compress')],
+                    [(T.B_PAGES, 'f:pages'), (T.B_MERGE, 'f:merge')])
+
+
+def kind_of(document):
+    """امتداد الملف لو مدعوم، وإلا نص فاضي."""
+    if document is None:
+        return ''
+    if document.mime_type == 'application/pdf':
+        return '.pdf'
+    suffix = os.path.splitext(document.file_name or '')[1].lower()
+    return suffix if suffix == '.pdf' or suffix in docs.OFFICE else ''
+
+
+async def collect_pdf(message, context):
+    merge = context.user_data['merge']
+    if len(merge['files']) < docs.MAX_MERGE and (message.document.file_size or 0) <= TOOL_BYTES:
+        merge['files'].append((message.message_id, message.document))
+    async with merge['lock']:
+        count = len(merge['files'])
+        if merge.get('shown') == count:
+            return
+        merge['shown'] = count
+        await edit(merge['status'], T.MERGE_COUNT.format(count=count, limit=docs.MAX_MERGE),
+                   keyboard([(T.B_MERGE_DONE, 'f:make'), (T.B_CANCEL, 'go:cancel')]))
+
+
+async def on_doc(update: Update, context: Context):
+    query = update.callback_query
+    name, status, original = query.data[2:], query.message, query.message.reply_to_message
+    document = original.document if original else None
+    merge = context.user_data.get('merge')
+    if name == 'make':
+        if not merge or len(merge['files']) < 2:
+            await query.answer(T.MERGE_FEW, show_alert=True)
+            return
+    elif not kind_of(document):
+        await query.answer(T.FILE_GONE, show_alert=True)
+        return
+    if query.from_user.id in busy:
+        await query.answer(T.BUSY, show_alert=True)
+        return
+    await query.answer()
+    if name != 'make' and (document.file_size or 0) > TOOL_BYTES:
+        await edit(status, T.FILE_BIG.split('\n')[0])
+    elif name == 'menu':
+        context.user_data.pop('wait', None)
+        await edit(status, T.DOC_PDF, pdf_menu())
+    elif name == 'pages':
+        context.user_data['wait'] = ('pages', document)
+        await edit(status, T.PAGES_ASK, keyboard([(T.B_BACK, 'f:menu')]))
+    elif name == 'merge':
+        context.user_data['merge'] = {'files': [], 'status': status, 'lock': asyncio.Lock()}
+        await collect_pdf(original, context)
+    else:
+        files = [document]
+        if name == 'make':
+            files = [d for _, d in sorted(merge['files'], key=lambda x: x[0])]
+            context.user_data.pop('merge', None)
+        await edit(status, T.WORKING)
+        await run_doc(context.bot, status.chat.id, query.from_user.id, status, files, name)
+
+
+async def run_doc(bot, chat_id, uid, status, files, name, value=None):
+    if uid in busy:
+        await edit(status, T.BUSY)
+        return
+    busy.add(uid)
+    try:
+        stop = await blocked_by(bot, uid)
+        if stop:
+            await edit(status, *stop)
+            return
+        stem = re.sub(r'[^\w\- ]', '', os.path.splitext(files[0].file_name or '')[0]).strip()[:60] or 'file'
+        async with office:
+            with media.workspace() as folder:
+                sources = []
+                for number, item in enumerate(files):
+                    sources.append(os.path.join(folder, f'source{number}'))
+                    await (await bot.get_file(item.file_id)).download_to_drive(sources[-1], read_timeout=120)
+                source, note = sources[0], None
+                work = {
+                    'topdf': lambda: docs.to_pdf(source, folder, kind_of(files[0])),
+                    'word': lambda: docs.to_word(source, folder),
+                    'text': lambda: docs.text_word(source, folder),
+                    'images': lambda: docs.images(source, folder),
+                    'compress': lambda: docs.compress(source, folder),
+                    'pages': lambda: docs.extract(source, folder, value),
+                    'make': lambda: docs.merge(sources, folder),
+                }[name]
+                result = await in_thread(Job(), work)
+                if name == 'images':
+                    for start_at in range(0, len(result), 10):
+                        group = [InputMediaPhoto(open(p, 'rb').read()) for p in result[start_at:start_at + 10]]
+                        if len(group) == 1:
+                            await bot.send_photo(chat_id, group[0].media, write_timeout=180)
+                        else:
+                            await bot.send_media_group(chat_id, group, read_timeout=120, write_timeout=180)
+                else:
+                    if name == 'compress':
+                        note = T.SHRUNK.format(before=media.size_text(os.path.getsize(source)),
+                                               after=media.size_text(os.path.getsize(result)))
+                    elif name == 'word':
+                        note = T.DOC_ARABIC
+                    if os.path.getsize(result) > media.MAX_BYTES:
+                        raise media.Problem(T.E_BIG)
+                    with open(result, 'rb') as f:
+                        await bot.send_document(chat_id, f, filename=stem + os.path.splitext(result)[1], caption=note,
+                                                read_timeout=120, write_timeout=180)
+        await db(store.count, uid)
+        await remove(status)
+    except media.Problem as error:
+        await edit(status, str(error))
+    except Exception as error:
+        log.warning("أداة الملفات %s: %s: %s", name, type(error).__name__, str(error)[:300])
+        slow = isinstance(error, (TimeoutError, subprocess.TimeoutExpired))
+        await edit(status, T.E_SLOW if slow else T.DOC_FAILED)
     finally:
         busy.discard(uid)
 
@@ -566,6 +711,7 @@ async def on_go(update: Update, context: Context):
         await db(store.set_state, uid, ON if state == MUTED else MUTED)
     if page in ('home', 'notify'):
         context.user_data.pop('pdf', None)
+        context.user_data.pop('merge', None)
         await edit(message, *await home_screen(uid))
     elif page == 'help':
         await edit(message, T.HELP, back)
@@ -679,7 +825,15 @@ async def on_error(update, context):
     log.error("خطأ في البوت", exc_info=context.error)
 
 
+async def sweep():
+    while True:
+        await asyncio.sleep(600)
+        await asyncio.to_thread(media.clean, 1800)
+
+
 async def set_menu(app):
+    task = asyncio.create_task(sweep())
+    tasks.add(task)
     commands = [BotCommand('start', 'القائمة الرئيسية'), BotCommand('pdf', 'صور إلى PDF'),
                 BotCommand('qr', 'إنشاء رمز QR'), BotCommand('help', 'طريقة الاستخدام')]
     try:
@@ -703,7 +857,7 @@ def build():
     app.add_handler(MessageHandler(new & private & files & ~filters.CaptionRegex(r'https?://'), on_media))
     app.add_handler(MessageHandler(new & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_text))
     for pattern, handler in ((r'^d:[hmla]:', on_download), (r'^(a:|v:tools$)', on_under_video), (r'^t:', on_tool),
-                             (r'^p:', on_photo_tool), (r'^go:', on_go), (r'^o:', on_admin), (r'', on_old)):
+                             (r'^p:', on_photo_tool), (r'^f:', on_doc), (r'^go:', on_go), (r'^o:', on_admin), (r'', on_old)):
         app.add_handler(CallbackQueryHandler(handler, pattern=pattern))
     app.add_error_handler(on_error)
     return app

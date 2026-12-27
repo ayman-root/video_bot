@@ -6,3 +6,6 @@ imageio-ffmpeg
 pillow
 psycopg[binary]
 tzdata
+pypdf
+python-docx
+pdf2docx

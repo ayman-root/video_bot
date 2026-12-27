@@ -7,6 +7,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import time
 from urllib.parse import urlsplit
 
 import yt_dlp
@@ -15,11 +16,14 @@ from PIL import Image, ImageOps
 import texts as T
 
 log = logging.getLogger("video_bot")
+SAFE_ENV = {'PATH': os.environ.get('PATH', ''), 'LANG': 'C.UTF-8'}   # من غير توكن البوت
 MAX_BYTES = 49_000_000          # تليجرام بيرفض اللي فوق 50 ميجا
 MAX_SOURCE = 150_000_000
 MAX_ENCODE_SECONDS = 600        # السيرفر المجاني ضعيف
 ENCODE_TIMEOUT = 540
 QUALITIES = {'h': [1080, 720, 480, 360], 'm': [480, 360], 'l': [360, 240]}
+# كل الملفات المؤقتة هنا: بتتمسح بعد كل عملية، ومع كل تشغيل، وكل 10 دقايق لو حاجة فضلت
+WORK = os.path.join(tempfile.gettempdir(), 'video_bot_work')
 DownloadError = yt_dlp.utils.DownloadError
 
 
@@ -34,6 +38,21 @@ class TooBig(Problem):
 
 class Stopped(Exception):
     pass
+
+
+def clean(older_than=0):
+    os.makedirs(WORK, exist_ok=True)
+    os.chmod(WORK, 0o711)
+    for entry in os.scandir(WORK):
+        try:
+            if time.time() - entry.stat().st_mtime >= older_than:
+                shutil.rmtree(entry.path, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def workspace():
+    return tempfile.TemporaryDirectory(dir=WORK, ignore_cleanup_errors=True)
 
 
 # ---------- ffmpeg ----------
@@ -54,7 +73,7 @@ def ffmpeg(*args, out=None):
     problem = 'ffmpeg missing'
     for exe in ffmpeg_paths():
         run = subprocess.run([exe, '-y', '-nostdin', '-hide_banner', '-loglevel', 'error', '-threads', '2',
-                              *map(str, args), *([out] if out else [])], capture_output=True, timeout=ENCODE_TIMEOUT)
+                              *map(str, args), *([out] if out else [])], capture_output=True, timeout=ENCODE_TIMEOUT, env=SAFE_ENV)
         if run.returncode == 0 and (out is None or (os.path.exists(out) and os.path.getsize(out))):
             return out
         problem = run.stderr.decode('utf-8', 'replace')[-300:]
@@ -69,7 +88,7 @@ def probe(path):
     text = ''
     for exe in ffmpeg_paths()[:1]:
         text = subprocess.run([exe, '-hide_banner', '-nostdin', '-i', path], capture_output=True,
-                              timeout=60).stderr.decode('utf-8', 'replace')
+                              timeout=60, env=SAFE_ENV).stderr.decode('utf-8', 'replace')
     found = re.search(r'Duration: (\d+):(\d+):([\d.]+)', text)
     seconds = int(found[1]) * 3600 + int(found[2]) * 60 + float(found[3]) if found else 0.0
     size = re.search(r'Video:.*?\b(\d{2,5})x(\d{2,5})\b', text)
@@ -204,7 +223,7 @@ def key_frames(source):
     """أوقات الصور الأساسية، عشان نقسم من غير إعادة ضغط."""
     run = subprocess.run([ffmpeg_paths()[0], '-hide_banner', '-nostdin', '-skip_frame', 'nokey', '-i', source,
                           '-map', '0:v:0', '-an', '-fps_mode', 'passthrough', '-vf', 'showinfo', '-f', 'null', '-'],
-                         capture_output=True, timeout=ENCODE_TIMEOUT)
+                         capture_output=True, timeout=ENCODE_TIMEOUT, env=SAFE_ENV)
     return [float(x) for x in re.findall(r'pts_time:\s*([\d.]+)', run.stderr.decode('utf-8', 'replace'))]
 
 
@@ -307,6 +326,9 @@ def parse_range(text):
             value = value * 60 + int(piece)
         times.append(value)
     return (times[0], times[1]) if times[0] < times[1] else None
+
+
+clean()
 
 
 def explain(error):
