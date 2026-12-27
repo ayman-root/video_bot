@@ -313,6 +313,7 @@ greeted = set()      # المالك بيتبعتله زراير التحكم م�
 
 async def start(update: Update, context: Context):
     uid, bot = update.effective_user.id, context.bot
+    await drop_ask(bot, uid, context)
     context.user_data.clear()
     await lock_vault(bot, uid)
     await db(store.seen, uid)
@@ -1043,7 +1044,7 @@ async def on_calc(message, context, wait, text):
         return
     lock = await db(store.vault_lock, uid)
     if wait[0] == 'reset':
-        await reset_phone(message, context, text)
+        await step(message, T.RESET_PHONE, home_key())      # الكتابة مش مقبولة، المشاركة بس
         return
     if wait[0] == 'code':
         await reset_code(message, context, typed)
@@ -1112,26 +1113,43 @@ def owner_or_no_keys(uid):
     return owner_keys() if uid == OWNER else ReplyKeyboardRemove()
 
 
+async def ask_number(bot, uid, context):
+    """زرار مشاركة الرقم من تليجرام، تحت خانة الكتابة."""
+    note = await bot.send_message(uid, '👇', reply_markup=ReplyKeyboardMarkup(
+        [[KeyboardButton(T.K_RESCUE_SHARE, request_contact=True, style=GREEN)]], resize_keyboard=True, one_time_keyboard=True))
+    context.user_data['ask'] = note.message_id
+
+
+async def drop_ask(bot, uid, context):
+    """يشيل زرار المشاركة بعد ما يخلص أو يرجع."""
+    message_id = context.user_data.pop('ask', None)
+    if not message_id:
+        return
+    try:
+        await bot.delete_message(uid, message_id)
+    except TelegramError:
+        pass
+    await remove(await bot.send_message(uid, '✅', reply_markup=owner_or_no_keys(uid)))
+
+
 async def contact_shared(update: Update, context: Context):
-    """المستخدم أكد رقمه من زرار تليجرام، فالرقم مضمون إنه بتاعه."""
-    message, uid = update.message, update.effective_user.id
-    session, contact = open_vaults.get(uid), message.contact
-    if context.user_data.get('wait') != ('rescue',) or not session:
+    """المستخدم شارك رقمه من زرار تليجرام، فالرقم مضمون إنه بتاعه."""
+    message, uid, bot = update.message, update.effective_user.id, context.bot
+    wait, session, contact = context.user_data.get('wait'), open_vaults.get(uid), message.contact
+    if wait not in (('rescue',), ('reset',)) or wait == ('rescue',) and not session:
+        return
+    if contact.user_id != uid:
+        await step(message, T.RESCUE_WRONG, keyboard([(T.B_BACK, 'v:home', None)]) if session else home_key())
         return
     await remove(message)
-    if contact.user_id != uid:
-        await edit(session['menu'], T.RESCUE_WRONG, keyboard([(T.B_BACK, 'v:home', None)]))
-        return
     context.user_data.pop('wait', None)
+    await drop_ask(bot, uid, context)
     number = '+' + ''.join(c for c in contact.phone_number if c.isdigit())
+    if wait == ('reset',):
+        await reset_shared(bot, uid, context, number)
+        return
     await asyncio.to_thread(store.set_rescue, uid, vault.keep_spare(uid, session['key']), vault.phone_mark(uid, number))
-    await save_backup(context.bot)
-    await remove(await message.chat.send_message('✅', reply_markup=owner_or_no_keys(uid)))     # يشيل زرار الرقم من تحت
-    for message_id in session.pop('ask', []):
-        try:
-            await context.bot.delete_message(uid, message_id)
-        except TelegramError:
-            pass
+    await save_backup(bot)
     await edit(session['menu'], *await vault_screen(uid, T.RESCUE_DONE))
 
 
@@ -1146,30 +1164,26 @@ async def start_reset(message, context):
     else:
         context.user_data['wait'] = ('reset',)
         await step(message, T.RESET_PHONE, home_key())
+        await ask_number(context.bot, uid, context)
 
 
-async def reset_phone(message, context, text):
-    uid = message.from_user.id
+async def reset_shared(bot, uid, context, number):
+    """الرقم اللي شاركه لازم يكون نفس اللي أكده وقت التفعيل."""
     row = await db(store.rescue, uid)
     recent = [t for t in reset_tries.get(uid, []) if time.time() - t < 86400]
     if not row or len(recent) >= 5:
-        context.user_data.pop('wait', None)
-        await step(message, T.RESET_MANY if row else T.RESET_NONE, home_key())
+        await panel(bot, uid, T.RESET_MANY if row else T.RESET_NONE, home_key())
         return
     reset_tries[uid] = recent + [time.time()]
-    found = phone.parse(text[:40])
-    number = f'+{found.country_code}{phone.phonenumbers.national_significant_number(found)}' if found else \
-        '+' + ''.join(c for c in vault.digits(text) if c.isdigit())
     if not vault.same(vault.phone_mark(uid, number), row[1]):
-        await step(message, T.RESET_BAD, home_key())
+        await panel(bot, uid, T.RESET_BAD, home_key())
         return
     if not T.RESET_HOURS:
-        await step(message, *new_code(uid, context))
+        await panel(bot, uid, *new_code(uid, context))
         return
-    context.user_data.pop('wait', None)
     await asyncio.to_thread(store.set_reset, uid, int(time.time() + T.RESET_HOURS * 3600))
-    await save_backup(context.bot)
-    await step(message, T.RESET_WAIT.format(hours=T.RESET_HOURS), home_key([(T.B_RESET_CANCEL, 'r:cancel', RED)]))
+    await save_backup(bot)
+    await panel(bot, uid, T.RESET_WAIT.format(hours=T.RESET_HOURS), home_key([(T.B_RESET_CANCEL, 'r:cancel', RED)]))
 
 
 def new_code(uid, context):
@@ -1273,7 +1287,7 @@ async def move_old_files(bot, uid):
 
 
 async def clear_shown(bot, uid, session):
-    ids, session['shown'] = session['shown'] + session.pop('ask', []), []
+    ids, session['shown'] = session['shown'], []
     for start_at in range(0, len(ids), 100):
         try:
             await bot.delete_messages(uid, ids[start_at:start_at + 100])
@@ -1408,9 +1422,11 @@ async def on_vault(update: Update, context: Context):
     await query.answer()
     if page == 'lock':
         context.user_data.pop('wait', None)
+        await drop_ask(bot, uid, context)
         await lock_vault(bot, uid)
     elif page == 'home':
         context.user_data.pop('wait', None)
+        await drop_ask(bot, uid, context)
         await clear_shown(bot, uid, session)
         await edit(session['menu'], *await vault_screen(uid))
     elif page == 'pin':
@@ -1419,9 +1435,7 @@ async def on_vault(update: Update, context: Context):
     elif page == 'rescue' and vault.SECRET:
         context.user_data['wait'] = ('rescue',)
         await edit(session['menu'], T.RESCUE_SHARE, keyboard([(T.B_BACK, 'v:home', None)]))
-        note = await bot.send_message(uid, '👇', reply_markup=ReplyKeyboardMarkup(
-            [[KeyboardButton(T.K_RESCUE_SHARE, request_contact=True, style=GREEN)]], resize_keyboard=True, one_time_keyboard=True))
-        session.setdefault('ask', []).append(note.message_id)
+        await ask_number(bot, uid, context)
     elif page == 'unrescue':
         await asyncio.to_thread(store.drop_rescue, uid)
         await save_backup(bot)
@@ -1474,6 +1488,7 @@ async def on_go(update: Update, context: Context):
         return
     await query.answer()
     context.user_data.pop('wait', None)
+    await drop_ask(context.bot, uid, context)
     if page == 'notify':
         await db(store.seen, uid)
         state = await db(store.state, uid, default=ON)
