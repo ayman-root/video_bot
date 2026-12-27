@@ -428,7 +428,7 @@ async def on_text(update: Update, context: Context):
         await pass_message(message, context, wait)
         return
     if wait and wait[0] == 'wallet' and message.text:
-        await ask_cash(message, context)
+        await read_wallet(message, context, wait[1])
         return
     if wait and wait[0] == 'find' and uid == OWNER and message.text and not re.search(r'https?://', text):
         await step(message, *await find_screen(text))      # يفضل مستني، عشان يقدر يبحث تاني على طول
@@ -1598,8 +1598,22 @@ async def on_invite(update: Update, context: Context):
                                show_alert=True)
         else:
             await query.answer()
-            context.user_data['wait'] = ('wallet',)
-            await edit(query.message, T.INVITE_WALLET.format(amount=amount), keyboard([(T.B_BACK, 'go:invite', None)]))
+            context.user_data.pop('wait', None)
+            context.user_data.pop('cash', None)
+            await edit(query.message, *pay_choose(amount))
+        return
+    if page == 'way':
+        await query.answer()
+        ready = await cash_ready(uid)
+        if not ready or rest[0] not in T.PAY_WAYS:
+            await edit(query.message, *await invite_screen(uid))
+            return
+        context.user_data['wait'] = ('wallet', rest[0])
+        await edit(query.message, *pay_ask(rest[0], ready[1]))
+        return
+    if page == 'send':
+        await query.answer()
+        await send_cash(query, context)
         return
     await query.answer()
     if not OWNER or uid != OWNER or page not in ('paid', 'no'):
@@ -1619,29 +1633,82 @@ async def on_invite(update: Update, context: Context):
         log.warning("إشعار السحب: %s", error)
 
 
-async def ask_cash(message, context):
-    """رقم المحفظة يوصل للمالك، والتحويل بيعمله بنفسه."""
-    context.user_data.pop('wait', None)
-    user, bot = message.from_user, context.bot
-    stats = await db(store.invite_stats, user.id)
-    amount = balance(stats)
-    if not OWNER or not stats or stats['waiting'] or stats['new'] < T.INVITE_MIN:
-        await step(message, *await invite_screen(user.id))
+async def cash_ready(uid):
+    """(البيانات, المبلغ) لو مسموحله يسحب دلوقتي، وإلا None."""
+    stats = await db(store.invite_stats, uid)
+    if not OWNER or not stats or not await invites_on() or stats['waiting'] or stats['new'] < T.INVITE_MIN:
+        return None
+    return stats, balance(stats)
+
+
+def pay_choose(amount):
+    ways = [(name, f'i:way:{key}', style) for key, (name, style) in T.PAY_WAYS.items()]
+    return T.PAY_CHOOSE.format(amount=amount), keyboard(ways[:1], ways[1:3], ways[3:], [(T.B_BACK, 'go:invite', None)])
+
+
+def pay_ask(way, amount, problem=''):
+    text = (T.PAY_INSTA if way == 'insta' else T.PAY_NUMBER).format(way=T.PAY_WAYS[way][0], amount=amount)
+    return text + problem, keyboard([(T.B_BACK, 'i:cash', None)])
+
+
+def read_account(way, text):
+    """(الرقم أو العنوان, الاسم, المشكلة لو فيه)."""
+    text = ' '.join(re.sub(r'[\u200e\u200f\u202a-\u202e]', '', text).translate(
+        str.maketrans('٠١٢٣٤٥٦٧٨٩', '0123456789')).split())[:150]
+    found = re.search(r'(?<![\d+])(?:\+?20|0)1[0125](?:[ -]?\d){8}(?!\d)', text)
+    if not found and way == 'insta':
+        found = re.search(r'[A-Za-z0-9._-]{2,50}@instapay\b', text, re.I)
+    if not found:
+        return '', '', T.PAY_BAD_INSTA if way == 'insta' else T.PAY_BAD
+    number = found[0]
+    if '@' not in number:
+        number = '0' + re.sub(r'\D', '', number)[-10:]
+    name = (text[:found.start()] + ' ' + text[found.end():]).strip(' -:،,')
+    return number, ' '.join(name.split())[:60], '' if len(re.findall(r'[^\W\d_]', name)) > 1 else T.PAY_NO_NAME
+
+
+async def read_wallet(message, context, way):
+    """كتب بيانات الاستلام: نراجعها معاه قبل ما الطلب يتبعت."""
+    ready = await cash_ready(message.from_user.id)
+    if not ready:
+        context.user_data.pop('wait', None)
+        await step(message, *await invite_screen(message.from_user.id))
         return
+    number, name, problem = read_account(way, message.text)
+    if problem:
+        await step(message, *pay_ask(way, ready[1], problem))
+        return
+    context.user_data.pop('wait', None)
+    context.user_data['cash'] = (way, number, name)
+    await step(message, T.PAY_CONFIRM.format(way=T.PAY_WAYS[way][0], number=html.escape(number), name=html.escape(name), amount=ready[1]),
+               keyboard([(T.B_PAY_SEND, 'i:send', GREEN)], [(T.B_PAY_EDIT, f'i:way:{way}', BLUE)], [(T.B_BACK, 'i:cash', None)]))
+
+
+async def send_cash(query, context):
+    """الطلب يوصل للمالك، والتحويل بيعمله بنفسه."""
+    user, bot, message = query.from_user, context.bot, query.message
+    account = context.user_data.pop('cash', None)      # قبل أي انتظار، عشان الدوسة التانية ما تبعتش طلبين
+    ready = await cash_ready(user.id)
+    if not account or not ready:
+        await edit(message, *await invite_screen(user.id))
+        return
+    (way, number, holder), (stats, amount) = account, ready
     name = secrets.token_hex(6)
     await asyncio.to_thread(store.ask_payout, name, user.id, amount, stats['new'])
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(T.B_PAY_COPY, copy_text=CopyTextButton(number))],
+        [button(T.B_PAID, f'i:paid:{name}', GREEN), button(T.B_REFUSE, f'i:no:{name}', RED)]])
     try:
         await bot.send_message(OWNER, T.INVITE_REQUEST.format(
             **stats, amount=amount, name=html.escape(user.full_name), username=f'@{user.username}' if user.username else '',
-            id=user.id, wallet=html.escape(message.text[:120])), reply_markup=keyboard(
-            [(T.B_PAID, f'i:paid:{name}', GREEN), (T.B_REFUSE, f'i:no:{name}', RED)]))
+            id=user.id, way=T.PAY_WAYS[way][0], number=html.escape(number), holder=html.escape(holder)), reply_markup=markup)
     except TelegramError as error:
         log.warning("طلب السحب: %s", error)
         await asyncio.to_thread(store.end_payout, name, 'no')
-        await step(message, T.TOOL_FAILED, home_key())
+        await edit(message, T.TOOL_FAILED, home_key())
         return
     await save_backup(bot)
-    await step(message, T.INVITE_ASKED.format(amount=amount), home_key())
+    await edit(message, T.INVITE_ASKED.format(amount=amount), home_key())
 
 
 # ---------- التنقل ----------
