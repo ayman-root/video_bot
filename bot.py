@@ -70,13 +70,26 @@ class BadLink(Exception):
     pass
 
 
+class NoAudio(Exception):
+    pass
+
+
+class ConvertFailed(Exception):
+    pass
+
+
 # ---------- التحميل ----------
-def ffmpeg_path():
-    path = shutil.which('ffmpeg')
-    if path:
-        return path
-    import imageio_ffmpeg
-    return imageio_ffmpeg.get_ffmpeg_exe()
+def ffmpeg_paths():
+    """نسخ ffmpeg الموجودة: اللي جاية مع البوت الأول، وبعدها بتاعة السيرفر."""
+    paths = []
+    try:
+        import imageio_ffmpeg
+        paths.append(imageio_ffmpeg.get_ffmpeg_exe())
+    except (ImportError, RuntimeError):
+        pass
+    if shutil.which('ffmpeg'):
+        paths.append(shutil.which('ffmpeg'))
+    return list(dict.fromkeys(paths))
 
 
 def check_public(url):
@@ -107,7 +120,7 @@ def fetch(url, folder, stop, limit, **extra):
         'noprogress': True,
         'socket_timeout': 30,
         'http_chunk_size': 10485760,
-        'ffmpeg_location': ffmpeg_path(),
+        'ffmpeg_location': next(iter(ffmpeg_paths()), None),
         'progress_hooks': [watch],
         **extra,
     }
@@ -137,16 +150,44 @@ def get_video(url, folder, stop, mode):
     raise TooBig
 
 
+def to_mp3(source, out):
+    """يحوّل لـ MP3. يرجّع False لو الملف مفيهوش صوت فعلًا."""
+    problem = 'ffmpeg missing'
+    for ffmpeg in ffmpeg_paths():
+        run = subprocess.run([ffmpeg, '-y', '-nostdin', '-loglevel', 'error', '-i', source,
+                              '-map', '0:a:0', '-b:a', '128k', out], capture_output=True, timeout=180)
+        if run.returncode == 0 and os.path.exists(out) and os.path.getsize(out):
+            if os.path.getsize(out) > MAX_BYTES:
+                raise TooBig
+            return True
+        problem = run.stderr.decode('utf-8', 'replace')[-300:]
+        if 'matches no streams' in problem:
+            return False
+    log.warning("فشل تحويل MP3: %s", problem)
+    raise ConvertFailed
+
+
 def get_audio(url, folder, stop):
-    path, info = fetch(url, folder, stop, MAX_AUDIO_SOURCE, format='ba/b')
+    """يجرّب ملف الصوت، ولو طلع فاضي ياخد الصوت من الفيديو نفسه."""
     out = os.path.join(folder, 'audio.mp3')
-    run = subprocess.run([ffmpeg_path(), '-y', '-nostdin', '-loglevel', 'error', '-i', path,
-                          '-vn', '-b:a', '128k', out], capture_output=True, timeout=180)
-    if run.returncode or not os.path.exists(out):
-        raise yt_dlp.utils.DownloadError('no audio in this link')
-    if os.path.getsize(out) > MAX_BYTES:
-        raise TooBig
-    return out, info
+    error = None
+    for options in ({'format': 'ba/b'},
+                    {'format': 'bv*+ba/b', 'merge_output_format': 'mp4', 'format_sort': ['vcodec:h264', 'res:360']},
+                    {'format': 'b/bv*+ba', 'merge_output_format': 'mp4'}):
+        sub = tempfile.mkdtemp(dir=folder)
+        try:
+            path, info = fetch(url, sub, stop, MAX_AUDIO_SOURCE, **options)
+            if to_mp3(path, out):
+                return out, info
+            error = error or NoAudio()
+        except (ConvertFailed, TooBig) as e:
+            error = error or e
+        except yt_dlp.utils.DownloadError as e:
+            if error is None:
+                raise
+            log.warning("محاولة الصوت التانية فشلت: %s", str(e)[:200])
+        shutil.rmtree(sub, ignore_errors=True)
+    raise error
 
 
 def explain(error):
@@ -157,12 +198,15 @@ def explain(error):
         return "أخد وقت طويل جدًا. جرّب جودة أقل أو فيديو أقصر."
     if isinstance(error, BadLink):
         return "اللينك مش مظبوط أو الموقع مش موجود."
+    if isinstance(error, NoAudio):
+        return "الفيديو ده مفيهوش صوت."
+    if isinstance(error, ConvertFailed):
+        return "حصلت مشكلة وأنا بحوّل الصوت. جرّب تاني بعد شوية."
     text = str(error).lower()
     for words, answer in (
         (('not a bot', 'http error 429', 'rate-limit', 'rate limit'), "الموقع رافض التحميل من السيرفر دلوقتي. جرّب بعد شوية."),
         (('private', 'login', 'log in', 'sign in', 'cookies'), "الفيديو خاص أو محتاج تسجيل دخول، فما أقدرش أوصله."),
         (('unsupported url',), "الموقع ده مش مدعوم."),
-        (('no audio',), "الفيديو ده مفيهوش صوت."),
         (('no video',), "اللينك ده مفيهوش فيديو."),
         (('not available in your', 'geo'), "الفيديو مش متاح في بلد السيرفر."),
         (('unavailable', 'removed', 'deleted', 'http error 404', 'not found', 'does not exist'), "الفيديو اتمسح أو اللينك غلط."),
@@ -221,12 +265,35 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     urls = urls[:MAX_LINKS]
     key = remember(message.from_user.id if message.from_user else 0, urls)
     title = "اختار الجودة:" if len(urls) == 1 else f"عندك {len(urls)} لينكات، اختار الجودة للكل:"
-    await message.reply_text(note + title, reply_markup=InlineKeyboardMarkup([
+    await message.reply_text(note + title, reply_markup=quality_keyboard(key))
+
+
+def quality_keyboard(key):
+    return InlineKeyboardMarkup([
         [InlineKeyboardButton("🎬 أعلى جودة", callback_data=f"h:{key}")],
         [InlineKeyboardButton("📱 متوسطة", callback_data=f"m:{key}"),
          InlineKeyboardButton("💾 خفيفة", callback_data=f"l:{key}")],
         [InlineKeyboardButton("🎵 صوت بس MP3", callback_data=f"a:{key}")],
-    ]))
+    ])
+
+
+async def audio_from_sent_video(bot, chat_id, video):
+    """ياخد الصوت من الفيديو اللي اتبعت في الشات نفسه (تليجرام بيسمح لحد 20 ميجا)."""
+    if not video or not video.file_size or video.file_size > 19_000_000:
+        return False
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        source, out = os.path.join(folder, 'video.mp4'), os.path.join(folder, 'audio.mp3')
+        try:
+            await (await bot.get_file(video.file_id)).download_to_drive(source, read_timeout=120)
+            if not await asyncio.to_thread(to_mp3, source, out):
+                return False
+        except (TelegramError, ConvertFailed, subprocess.TimeoutExpired) as error:
+            log.warning("الصوت من الشات فشل: %s", type(error).__name__)
+            return False
+        with open(out, 'rb') as f:
+            await bot.send_audio(chat_id, f, title='صوت', filename='audio.mp3', duration=video.duration,
+                                 caption=CAPTION, read_timeout=120, write_timeout=120)
+    return True
 
 
 async def deliver(bot, chat_id, user_id, url, mode):
@@ -269,7 +336,20 @@ async def on_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     busy_users.add(user_id)
     try:
         await query.answer()
-        status = await context.bot.send_message(chat_id, "⏳ جاري التحميل...")
+        video = getattr(query.message, 'video', None)
+        waiting = "⏳ جاري تجهيز الصوت..." if mode == 'a' else "⏳ جاري التحميل..."
+        if video:  # زرار الصوت اللي تحت الفيديو
+            status = await context.bot.send_message(chat_id, waiting)
+            async with slots:
+                if await audio_from_sent_video(context.bot, chat_id, video):
+                    await status.delete()
+                    return
+        else:      # قايمة الجودة: نكتب في نفس الرسالة
+            status = query.message
+            try:
+                await status.edit_text(waiting)
+            except TelegramError:
+                status = await context.bot.send_message(chat_id, waiting)
         failed = []
         for number, url in enumerate(urls, 1):
             if len(urls) > 1:
@@ -285,7 +365,8 @@ async def on_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 failed.append((f"{number}) " if len(urls) > 1 else "") + explain(error))
         try:
             if failed:
-                await status.edit_text("⚠️ " + "\n".join(failed))
+                await status.edit_text("⚠️ " + "\n".join(failed),
+                                       reply_markup=None if video else quality_keyboard(key))
             else:
                 await status.delete()
         except TelegramError:
