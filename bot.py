@@ -960,7 +960,7 @@ connections = {}  # رقم التوصيلة: هل هي بتاعة المالك
 
 
 async def personal(update: Update, context: Context):
-    """اللي يراسل المالك في الخاص لازم يكون داس Start في البوت، وإلا رسالته توصل للمالك هنا وتتمسح من الخاص."""
+    """اللي يراسل المالك في الخاص من غير ما يكون في البوت، بيجيله رد يدخل البوت. الرسايل ما بتتمسحش."""
     if update.business_connection:
         await connected(update.business_connection, context.bot)
         raise ApplicationHandlerStop
@@ -979,7 +979,7 @@ async def connected(link, bot):
     if not connections[link.id]:
         return
     rights = link.rights
-    ready = bool(link.is_enabled and rights and rights.can_reply and rights.can_delete_all_messages)
+    ready = bool(link.is_enabled and rights and rights.can_reply)
     await db(store.put, 'pm_link', link.id if link.is_enabled else '')
     text = T.PM_LINKED if ready else T.PM_RIGHTS if link.is_enabled else T.PM_UNLINKED
     await bot.send_message(OWNER, text)
@@ -994,45 +994,18 @@ async def check_personal(message, bot):
     if not connections[link] or not user or user.is_bot or user.id == OWNER or message.sender_business_bot \
             or message.chat.type != 'private':
         return
-    # لو مش متأكدين من بيانات المستخدمين، ما نمسحش رسالة حد
+    # لو مش متأكدين من بيانات المستخدمين، ما نضايقش حد مشترك أصلًا
     if not (store.permanent or saved['ready']) or await db(store.get, 'pm', '1', default='') != '1':
         return
     person = await db(store.person, user.id, default=False)
     if person is False or person and person['state'] != BLOCKED:
         return
-    if not await relay(bot, message):      # نوع غريب ما اتنقلش، نسيبه في الخاص
-        return
-    await bot.delete_business_messages(link, [message.message_id])
     if time.time() - prompted.get(user.id, 0) > 20:
         if len(prompted) > 5000:
             prompted.clear()
         prompted[user.id] = time.time()
         await bot.send_message(message.chat.id, T.PM_JOIN, business_connection_id=link, reply_markup=keyboard(
             [(T.B_PM_JOIN, f'https://t.me/{bot.username}?start=pm', GREEN)]))
-
-
-async def relay(bot, message):
-    """ينقل الرسالة للمالك جوه البوت. يرجّع True لما توصل فعلًا."""
-    user = message.from_user
-    head = T.PM_NEW.format(name=html.escape(user.full_name), username=f'@{user.username}' if user.username else '', id=user.id)
-    markup = keyboard([(T.B_PM_OPEN, f'https://t.me/{user.username}', BLUE)]) if user.username else None
-    body = html.escape((message.text or message.caption or '')[:3500 if message.text else 700])
-    text = f'{head}\n\n{body}' if body else head
-    if message.text:
-        await bot.send_message(OWNER, text, reply_markup=markup)
-        return True
-    for kind in ('photo', 'animation', 'video', 'voice', 'audio', 'document'):
-        item = getattr(message, kind)
-        if item:
-            file = item[-1] if kind == 'photo' else item
-            await getattr(bot, f'send_{kind}')(OWNER, file.file_id, caption=text, reply_markup=markup)
-            return True
-    for kind in ('sticker', 'video_note'):
-        if getattr(message, kind):
-            await bot.send_message(OWNER, text, reply_markup=markup)
-            await getattr(bot, f'send_{kind}')(OWNER, getattr(message, kind).file_id)
-            return True
-    return False
 
 
 PAGE = 8
