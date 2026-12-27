@@ -27,3 +27,5 @@ with media.workspace() as folder:
     segno.make("تجربة", micro=False).save(code, scale=8)
     assert media.read_qr(code) == "تجربة"
 print("كل أدوات الملفات شغالة")
+
+import bot  # noqa: E402,F401  الملف الرئيسي بيفتح سليم

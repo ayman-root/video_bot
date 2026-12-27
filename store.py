@@ -11,6 +11,9 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS users (id BIGINT PRIMARY KEY, joined TEXT NOT NULL, last_day TEXT NOT NULL,"
     " used INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, state INTEGER NOT NULL DEFAULT 0,"
     " name TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS vaults (uid BIGINT PRIMARY KEY, lock TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS vault_files (id TEXT PRIMARY KEY, uid BIGINT NOT NULL, file_id TEXT NOT NULL,"
+    " message_id BIGINT NOT NULL, added TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
 )
 ON, MUTED, BLOCKED = 0, 1, 2
@@ -123,6 +126,30 @@ class Store:
         rows = self.run(fields + "id = ?", int(who)) if who.isdecimal() and len(who) < 18 else \
             self.run(fields + "username <> '' AND LOWER(username) = ?", who.lstrip('@').lower())
         return dict(zip(('id', 'name', 'username', 'joined', 'last_day', 'total', 'state'), rows[0])) if rows else None
+
+    # ---------- الخزنة (كل حاجة هنا متشفّرة) ----------
+    def vault_lock(self, uid):
+        rows = self.run("SELECT lock FROM vaults WHERE uid = ?", uid)
+        return rows[0][0] if rows else None
+
+    def set_vault_lock(self, uid, lock):
+        self.run("INSERT INTO vaults (uid, lock) VALUES (?, ?) ON CONFLICT (uid) DO UPDATE SET lock = excluded.lock", uid, lock)
+
+    def add_vault_file(self, uid, name, file_id, message_id):
+        added = datetime.now(ZoneInfo('UTC')).isoformat()
+        self.run("INSERT INTO vault_files (id, uid, file_id, message_id, added) VALUES (?, ?, ?, ?, ?)",
+                 name, uid, file_id, message_id, added)
+
+    def vault_files(self, uid):
+        """الأحدث الأول: (id, file_id, message_id)."""
+        return self.run("SELECT id, file_id, message_id FROM vault_files WHERE uid = ? ORDER BY added DESC, id", uid)
+
+    def drop_vault_file(self, uid, name):
+        self.run("DELETE FROM vault_files WHERE uid = ? AND id = ?", uid, name)
+
+    def drop_vault(self, uid):
+        self.run("DELETE FROM vault_files WHERE uid = ?", uid)
+        self.run("DELETE FROM vaults WHERE uid = ?", uid)
 
     def stats(self):
         day = today()
