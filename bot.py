@@ -24,8 +24,7 @@ import segno
 from flask import Flask
 from telegram import (BotCommand, BotCommandScopeChat, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaDocument,
                       InputMediaPhoto,
-                      KeyboardButton, LinkPreviewOptions, ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyParameters, Update,
-                      ChatAdministratorRights, KeyboardButtonRequestChat)
+                      KeyboardButton, LinkPreviewOptions, ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyParameters, Update)
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, ContextTypes, Defaults,
@@ -917,10 +916,6 @@ VAULT_SECONDS, VAULT_PAGE = 300, 5
 vault_saving = asyncio.Lock()
 
 
-async def storage():
-    return int(await db(store.get, 'storage', default='') or 0)
-
-
 async def on_calc(message, context, wait, text):
     """حاسبة حقيقية. ولو المكتوب هو الرقم السري، تتفتح الخزنة. الرقم الغلط بيتعامل كحساب عادي."""
     uid, bot = message.from_user.id, context.bot
@@ -931,7 +926,7 @@ async def on_calc(message, context, wait, text):
     lock = await db(store.vault_lock, uid)
     if text.strip() == T.VAULT_WORD and not lock:
         await remove(message)
-        if not await storage() or not (store.permanent or saved['ready']):
+        if not (store.permanent or saved['ready']):
             await message.chat.send_message(T.VAULT_OFF)
             return
         context.user_data['wait'] = ('pin', None, None)
@@ -1012,9 +1007,9 @@ async def close_idle(bot):
 
 
 async def store_file(message, bot):
-    """يشفّر الملف ويحفظه، وما يمسحوش من الشات غير بعد ما نتأكد إنه اتسجل."""
+    """يشفّر الملف ويسيبه في نفس الشات كملف مقفول محدش يعرف يفتحه، وما يمسحوش من الشات غير بعد ما نتأكد إنه اتسجل."""
     uid = message.from_user.id
-    session, place = open_vaults[uid], await storage()
+    session = open_vaults[uid]
     session['time'] = time.time()
     kind = next((k for k in ('photo', 'animation', 'video', 'audio', 'voice', 'video_note', 'document') if getattr(message, k)), None)
 
@@ -1022,7 +1017,7 @@ async def store_file(message, bot):
         note = await bot.send_message(uid, text)
         session['shown'].append(note.message_id)
 
-    if not kind or not place:
+    if not kind:
         await say(T.VAULT_FAIL)
         return
     item = getattr(message, kind)
@@ -1039,9 +1034,9 @@ async def store_file(message, bot):
             info = {'kind': kind, 'name': getattr(item, 'file_name', None) or '', 'caption': message.caption or ''}
             blob = await asyncio.to_thread(vault.seal, session['key'], info, data)
             name = secrets.token_hex(8)
-            sent = await bot.send_document(place, blob, filename=f'{name}.bin', disable_notification=True,
+            sent = await bot.send_document(uid, blob, filename=f'calc_{name[:6]}.dat', disable_notification=True,
                                            read_timeout=120, write_timeout=180)
-        await asyncio.to_thread(store.add_vault_file, uid, name, sent.document.file_id, sent.message_id)
+        await asyncio.to_thread(store.add_vault_file, uid, name, sent.document.file_id, -sent.message_id)
         if not await save_backup(bot):
             raise OSError('backup pending')
     except Exception as error:
@@ -1127,10 +1122,10 @@ async def on_vault(update: Update, context: Context):
         else:
             await asyncio.to_thread(store.drop_vault_file, uid, rest[0])
         await save_backup(bot)
-        place = await storage()
-        for _, _, message_id in gone:
+        old_place = int(await db(store.get, 'storage', default='') or 0)
+        for _, _, message_id in gone:      # بالسالب = في شات المستخدم، وبالموجب = من النسخة القديمة اللي كانت في قناة
             try:
-                await bot.delete_message(place, message_id)
+                await bot.delete_message(uid if message_id < 0 else old_place, abs(message_id))
             except TelegramError as error:
                 log.warning("مسح من الخزنة: %s", error)
         if page == 'sure':
@@ -1139,24 +1134,6 @@ async def on_vault(update: Update, context: Context):
         else:
             await remove(query.message)
             await edit(session['menu'], *await vault_screen(uid))
-
-
-async def storage_chosen(update: Update, context: Context):
-    """المالك اختار قناة الحفظ. تليجرام بيضيف البوت فيها لوحده."""
-    message = update.message
-    if message.from_user.id != OWNER or message.chat_shared.request_id != 7:
-        return
-    place = message.chat_shared.chat_id
-    try:
-        test = await context.bot.send_document(place, b'ok', filename='test.bin', disable_notification=True)
-        await context.bot.delete_message(place, test.message_id)
-    except TelegramError as error:
-        log.warning("قناة الخزنة: %s", error)
-        await message.reply_text(T.V_SETUP_FAIL)
-        return
-    await db(store.put, 'storage', str(place))
-    await save_backup(context.bot)
-    await message.reply_text(T.V_SETUP_OK.format(word=T.VAULT_WORD), reply_markup=owner_keys())
 
 
 # ---------- التنقل ----------
@@ -1389,8 +1366,7 @@ async def admin_screen(bot):
         [(T.B_FORCE_ON, 'o:force', GREEN) if force else (T.B_FORCE_OFF, 'o:force', RED)],
         [(T.B_PM_ON, 'o:pm', GREEN) if personal_on else (T.B_PM_OFF, 'o:pm', RED)],
         [(T.B_DEL_ON, 'o:pmdel', GREEN) if await db(store.get, 'pm_delete', '1', default='') == '1' else
-         (T.B_DEL_OFF, 'o:pmdel', RED)] if personal_on else [],
-        [(T.B_V_READY, 'o:vault', None) if await storage() else (T.B_V_SETUP, 'o:vault', BLUE)])
+         (T.B_DEL_OFF, 'o:pmdel', RED)] if personal_on else [])
 
 
 async def users_screen(page):
@@ -1499,20 +1475,6 @@ async def on_admin(update: Update, context: Context):
             await edit(message, T.PM_HOW.format(bot=context.bot.username), keyboard([(T.B_BACK, 'o:home')]))
             return
         await db(store.put, 'pm', '' if await db(store.get, 'pm', '1', default='') == '1' else '1')
-    if page == 'vault':
-        await query.answer(T.B_V_READY if await storage() else None)
-        if not await storage():      # تغيير القناة بعد كده يضيّع الملفات القديمة، فبتتظبط مرة واحدة
-            rights = dict.fromkeys(('is_anonymous', 'can_manage_video_chats', 'can_restrict_members', 'can_promote_members',
-                                    'can_change_info', 'can_post_stories', 'can_edit_stories', 'can_delete_stories'), False)
-            mine = ChatAdministratorRights(can_manage_chat=True, can_delete_messages=True, can_post_messages=True,
-                                           can_invite_users=True, **{**rights, 'can_promote_members': True})
-            bots = ChatAdministratorRights(can_manage_chat=True, can_delete_messages=True, can_post_messages=True,
-                                           can_invite_users=False, **rights)
-            await context.bot.send_message(OWNER, T.V_SETUP, reply_markup=ReplyKeyboardMarkup(
-                [[KeyboardButton(T.K_V_PICK, style=GREEN, request_chat=KeyboardButtonRequestChat(
-                    7, chat_is_channel=True, chat_has_username=False, user_administrator_rights=mine,
-                    bot_administrator_rights=bots))], [T.K_PANEL]], resize_keyboard=True))
-        return
     if page == 'pmdel':
         await db(store.put, 'pm_delete', '' if await db(store.get, 'pm_delete', '1', default='') == '1' else '1')
     if page == 'force':
@@ -1701,7 +1663,6 @@ def build():
     for name, handler in (('start', start), ('help', show_help), ('id', show_id), ('qr', qr_command),
                           ('pdf', pdf_command), ('phone', phone_command), ('admin', admin)):
         app.add_handler(CommandHandler(name, handler, filters=new & private))
-    app.add_handler(MessageHandler(new & private & filters.StatusUpdate.CHAT_SHARED, storage_chosen))
     files = filters.AUDIO | filters.VOICE | filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.VIDEO_NOTE | filters.Document.ALL
     app.add_handler(MessageHandler(new & private & files & ~filters.CaptionRegex(r'https?://'), on_media))
     app.add_handler(MessageHandler(new & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_text))
