@@ -18,7 +18,8 @@ from collections import OrderedDict
 
 import segno
 from flask import Flask
-from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
+from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaDocument,
+                      InputMediaPhoto,
                       LinkPreviewOptions, ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyParameters, Update)
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
@@ -32,7 +33,7 @@ from store import BLOCKED, MUTED, ON, Store, today
 
 TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '').strip()
 # لو الرقم اتكتب غلط، البوت يشتغل عادي ولوحة التحكم بس تتقفل
-OWNER = int(''.join(c for c in os.environ.get('OWNER_ID', '') if c.isdecimal()) or 0)
+OWNER = int(''.join(c for c in os.environ.get('OWNER_ID', '') if c.isdecimal()) or T.OWNER_ID)
 MAX_LINKS, MAX_PAGES = 5, 30
 TOOL_BYTES = 20_000_000       # تليجرام بيسمح للبوت يقرا ملفات لحد 20 ميجا
 JOB_TIMEOUT = 840
@@ -768,7 +769,7 @@ def label(person):
 async def admin_screen():
     numbers = await db(store.stats, default=dict.fromkeys(('users', 'new', 'active', 'today', 'total'), 0))
     force = await db(store.get, 'force', default='') == '1'
-    return T.ADMIN.format(warning='' if store.permanent else T.ADMIN_NO_DB, **numbers), keyboard(
+    return T.ADMIN.format(warning='' if store.permanent or saved['ready'] else T.ADMIN_NO_DB, **numbers), keyboard(
         [(T.B_USERS.format(count=numbers['users']), 'o:users:0')],
         [(T.B_SEND, 'o:send'), (T.B_REFRESH, 'o:home')],
         [(T.B_FORCE_ON if force else T.B_FORCE_OFF, 'o:force')])
@@ -949,6 +950,67 @@ async def broadcast(bot, message_id, status, target=None):
     await edit(status, T.SEND_DONE.format(sent=sent, gone=gone, failed=failed))
 
 
+# ---------- حفظ البيانات في شات المالك ----------
+BACKUP_NAME = 'video_bot_data.db'
+saved = {'ready': False, 'message': None}   # ready = اتأكدنا من النسخة القديمة، فمسموح نحفظ فوقها
+
+
+async def load_backup(bot):
+    """يرجّع البيانات من الملف المثبّت في شات المالك."""
+    if store.permanent or not OWNER or saved['ready']:
+        return
+    try:
+        pinned = (await bot.get_chat(OWNER)).pinned_message
+        document = pinned.document if pinned else None
+        if document and document.file_name == BACKUP_NAME and pinned.from_user and pinned.from_user.id == bot.id:
+            data = bytes(await (await bot.get_file(document.file_id)).download_as_bytearray())
+            if await asyncio.to_thread(store.restore, data):
+                saved['message'] = pinned.message_id
+                known.clear()
+            else:
+                log.error("نسخة البيانات تالفة، هنسيبها ونبدأ ملف جديد")
+        saved['ready'] = True
+    except (TelegramError, OSError) as error:
+        log.warning("تحميل البيانات: %s", error)     # نجرّب تاني بعدين، ومش هنحفظ فوق القديم
+
+
+async def save_backup(bot):
+    if store.permanent or not OWNER:
+        return
+    await load_backup(bot)
+    if not saved['ready'] or not store.dirty:
+        return
+    try:
+        data = await asyncio.to_thread(store.snapshot)
+        if saved['message']:
+            try:
+                await bot.edit_message_media(InputMediaDocument(data, filename=BACKUP_NAME, caption=T.BACKUP),
+                                             chat_id=OWNER, message_id=saved['message'], write_timeout=60)
+                return
+            except BadRequest as error:      # الرسالة اتمسحت أو قديمة، نبعت واحدة جديدة
+                log.warning("تحديث البيانات: %s", error)
+        message = await bot.send_document(OWNER, data, filename=BACKUP_NAME, caption=T.BACKUP,
+                                          disable_notification=True, write_timeout=60)
+        await bot.pin_chat_message(OWNER, message.message_id, disable_notification=True)
+        saved['message'] = message.message_id
+    except (TelegramError, OSError) as error:
+        store.dirty = True
+        log.warning("حفظ البيانات: %s", error)
+
+
+async def keep_saving(bot):
+    while True:
+        await asyncio.sleep(90)
+        try:
+            await save_backup(bot)
+        except Exception:
+            log.exception("حفظ البيانات")
+
+
+async def before_stop(app):
+    await save_backup(app.bot)
+
+
 # ---------- التشغيل ----------
 async def on_error(update, context):
     log.error("خطأ في البوت", exc_info=context.error)
@@ -961,8 +1023,9 @@ async def sweep():
 
 
 async def set_menu(app):
-    task = asyncio.create_task(sweep())
-    tasks.add(task)
+    await load_backup(app.bot)
+    for work in (sweep(), keep_saving(app.bot)):
+        tasks.add(asyncio.create_task(work))
     commands = [BotCommand('start', 'القائمة الرئيسية'), BotCommand('pdf', 'صور إلى PDF'),
                 BotCommand('qr', 'إنشاء رمز QR'), BotCommand('help', 'طريقة الاستخدام')]
     try:
@@ -975,7 +1038,7 @@ async def set_menu(app):
 
 
 def build():
-    app = (Application.builder().token(TOKEN).concurrent_updates(16).post_init(set_menu)
+    app = (Application.builder().token(TOKEN).concurrent_updates(16).post_init(set_menu).post_stop(before_stop)
            .defaults(Defaults(parse_mode=ParseMode.HTML, link_preview_options=LinkPreviewOptions(is_disabled=True)))
            .build())
     app.add_handler(TypeHandler(Update, track), group=-1)

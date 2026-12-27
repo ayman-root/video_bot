@@ -1,4 +1,4 @@
-"""تخزين المستخدمين والإحصائيات: Postgres لو DATABASE_URL موجود، وإلا ملف مؤقت.
+"""تخزين المستخدمين والإحصائيات: ملف بيتحفظ نسخة منه في شات المالك، أو Postgres لو DATABASE_URL موجود.
 بيتخزن رقم المستخدم واسمه ويوزره وعدد عملياته بس، من غير روابط ولا ملفات ولا رسايل."""
 import os
 import sqlite3
@@ -24,6 +24,7 @@ class Store:
     def __init__(self, url=''):
         self.url, self.lock, self.con = url, threading.Lock(), None
         self.permanent = bool(url)
+        self.dirty = False      # في تغيير لسه ما اتحفظش
         self.file = os.path.join(tempfile.gettempdir(), 'video_bot.db')
 
     def _open(self):
@@ -44,6 +45,8 @@ class Store:
                     if self.con is None:
                         self._open()
                     cursor = self.con.execute(sql, args)
+                    if not sql.startswith('SELECT'):
+                        self.dirty = True
                     return cursor.fetchall() if cursor.description else []
                 except Exception:
                     try:
@@ -54,6 +57,32 @@ class Store:
                     self.con = None
                     if attempt == 2:
                         raise
+
+    def snapshot(self):
+        with self.lock:
+            if self.con is None:
+                self._open()
+            self.dirty = False
+            return self.con.serialize()
+
+    def restore(self, data):
+        """يرجّع نسخة محفوظة. يرجّع False لو الملف تالف، ومن غير ما يلمس الموجود."""
+        try:
+            test = sqlite3.connect(':memory:')
+            test.deserialize(data)
+            test.execute("SELECT id, joined, last_day, used, total, state, name, username FROM users LIMIT 1")
+            test.execute("SELECT name, value FROM settings LIMIT 1")
+            test.close()
+        except sqlite3.Error:
+            return False
+        with self.lock:
+            if self.con is not None:
+                self.con.close()
+            with open(self.file, 'wb') as f:
+                f.write(data)
+            self._open()
+            self.dirty = False
+        return True
 
     def seen(self, uid, name='', username=''):
         day = today()
