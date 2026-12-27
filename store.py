@@ -1,0 +1,96 @@
+"""تخزين المستخدمين والإحصائيات: Postgres لو DATABASE_URL موجود، وإلا ملف مؤقت.
+بيتخزن رقم المستخدم وعدد عملياته بس، من غير أسماء ولا روابط."""
+import os
+import sqlite3
+import tempfile
+import threading
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS users (id BIGINT PRIMARY KEY, joined TEXT NOT NULL, last_day TEXT NOT NULL,"
+    " used INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, state INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
+)
+ON, MUTED, BLOCKED = 0, 1, 2
+
+
+def today():
+    return datetime.now(ZoneInfo('Africa/Cairo')).strftime('%Y-%m-%d')
+
+
+class Store:
+    def __init__(self, url=''):
+        self.url, self.lock, self.con = url, threading.Lock(), None
+        self.permanent = bool(url)
+        self.file = os.path.join(tempfile.gettempdir(), 'video_bot.db')
+
+    def _open(self):
+        if self.url:
+            import psycopg
+            self.con = psycopg.connect(self.url, autocommit=True, connect_timeout=15, prepare_threshold=None)
+        else:
+            self.con = sqlite3.connect(self.file, check_same_thread=False, isolation_level=None)
+        for line in SCHEMA:
+            self.con.execute(line)
+
+    def run(self, sql, *args):
+        if self.url:
+            sql = sql.replace('?', '%s')
+        with self.lock:
+            for attempt in (1, 2):   # القواعد المجانية بتقفل الاتصال لما تنام، فنفتحه تاني
+                try:
+                    if self.con is None:
+                        self._open()
+                    cursor = self.con.execute(sql, args)
+                    return cursor.fetchall() if cursor.description else []
+                except Exception:
+                    try:
+                        if self.con is not None:
+                            self.con.close()
+                    except Exception:
+                        pass
+                    self.con = None
+                    if attempt == 2:
+                        raise
+
+    def seen(self, uid):
+        day = today()
+        self.run("INSERT INTO users (id, joined, last_day) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET"
+                 " used = CASE WHEN users.last_day = excluded.last_day THEN users.used ELSE 0 END,"
+                 " last_day = excluded.last_day,"
+                 " state = CASE WHEN users.state = 2 THEN 0 ELSE users.state END", uid, day, day)
+
+    def used_today(self, uid):
+        rows = self.run("SELECT used FROM users WHERE id = ? AND last_day = ?", uid, today())
+        return rows[0][0] if rows else 0
+
+    def count(self, uid):
+        self.seen(uid)
+        self.run("UPDATE users SET used = used + 1, total = total + 1 WHERE id = ?", uid)
+
+    def state(self, uid):
+        rows = self.run("SELECT state FROM users WHERE id = ?", uid)
+        return rows[0][0] if rows else ON
+
+    def set_state(self, uid, state):
+        self.run("UPDATE users SET state = ? WHERE id = ?", state, uid)
+
+    def audience(self):
+        return [r[0] for r in self.run("SELECT id FROM users WHERE state = 0 ORDER BY id")]
+
+    def stats(self):
+        day = today()
+        row = self.run("SELECT COUNT(*), COALESCE(SUM(CASE WHEN joined = ? THEN 1 ELSE 0 END), 0),"
+                       " COALESCE(SUM(CASE WHEN last_day = ? THEN 1 ELSE 0 END), 0),"
+                       " COALESCE(SUM(CASE WHEN last_day = ? THEN used ELSE 0 END), 0),"
+                       " COALESCE(SUM(total), 0) FROM users", day, day, day)[0]
+        return dict(zip(('users', 'new', 'active', 'today', 'total'), map(int, row)))
+
+    def get(self, name, default=''):
+        rows = self.run("SELECT value FROM settings WHERE name = ?", name)
+        return rows[0][0] if rows else default
+
+    def put(self, name, value):
+        self.run("INSERT INTO settings (name, value) VALUES (?, ?)"
+                 " ON CONFLICT (name) DO UPDATE SET value = excluded.value", name, value)

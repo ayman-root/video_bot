@@ -1,56 +1,51 @@
+"""بوت تحميل الفيديوهات والأدوات.
+
+texts.py   كل الكلام والزراير والإعدادات (ده اللي بتعدله)
+media.py   التحميل والتحويل
+store.py   المستخدمين والإحصائيات
+"""
 import asyncio
+import html
 import io
-import ipaddress
 import logging
 import os
 import re
 import secrets
-import shutil
-import socket
 import subprocess
 import tempfile
 import threading
 from collections import OrderedDict
-from urllib.parse import urlsplit
 
 import segno
-import yt_dlp
 from flask import Flask
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import TelegramError
-from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
+from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions,
+                      ReplyParameters, Update)
+from telegram.constants import ParseMode
+from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
+from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes, Defaults,
                           MessageHandler, filters)
 
-# ============================================================
-#  الكلام والزراير: عدّل هنا براحتك (اللي بين علامات التنصيص بس)
-# ============================================================
-WELCOME = (
-    "أهلاً بيك 👋\n\n"
-    "🎬 ابعتلي لينك فيديو واختار الجودة أو صوت MP3.\n"
-    "📚 تقدر تبعت لحد 5 لينكات في رسالة واحدة.\n"
-    "🔳 لعمل QR اكتب: /qr وبعدها اللينك أو الكلام."
-)
-CAPTION = "يرجى الانضمام لقناة نور الاشراق الاسلاميه"
-BUTTONS = [
-    ("💛 انضم لقناة نور الاشراق", "https://t.me/nouralishraq"),
-    ("💙 تحميل التطبيق من المتجر", "https://play.google.com/store/apps/details?id=com.app.NoorAlishraq"),
-]
+import media
+import texts as T
+from store import BLOCKED, MUTED, ON, Store
 
-# ============================================================
-#  الإعدادات
-# ============================================================
-TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '').strip()
-MAX_LINKS = 5            # أقصى عدد لينكات في الرسالة
-MAX_BYTES = 49_000_000   # تليجرام بيرفض اللي فوق 50 ميجا
-MAX_AUDIO_SOURCE = 150_000_000
-LINK_TIMEOUT = 240       # ثواني لكل لينك
-PARALLEL = 2             # عدد التحميلات في نفس الوقت (السيرفر المجاني ضعيف)
-QUALITIES = {'h': [1080, 720, 480, 360], 'm': [480, 360], 'l': [360, 240]}
+TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '').strip()
+OWNER = int(os.environ.get('OWNER_ID', '').strip() or 0)
+MAX_LINKS, MAX_PAGES = 5, 30
+TOOL_BYTES = 20_000_000       # تليجرام بيسمح للبوت يقرا ملفات لحد 20 ميجا
+JOB_TIMEOUT = 840
+Context = ContextTypes.DEFAULT_TYPE
 
 logging.basicConfig(level=logging.WARNING)
+logging.getLogger('yt_dlp_quiet').setLevel(logging.CRITICAL)
 log = logging.getLogger("video_bot")
-
+store = Store(os.environ.get('DATABASE_URL', '').strip())
 app_flask = Flask(__name__)
+
+links = OrderedDict()          # الروابط المستنية اختيار الصيغة
+busy = set()
+slots = asyncio.Semaphore(2)   # عمليتين في نفس الوقت بس، السيرفر المجاني ضعيف
+tasks = set()
 
 
 @app_flask.route('/')
@@ -58,332 +53,660 @@ def home():
     return "Bot is running 24/7!"
 
 
-class TooBig(Exception):
-    pass
+# ---------- مساعدات ----------
+def button(text, data):
+    return InlineKeyboardButton(text, url=data) if data.startswith('https://') else \
+        InlineKeyboardButton(text, callback_data=data)
 
 
-class Stopped(Exception):
-    pass
+def keyboard(*rows):
+    return InlineKeyboardMarkup([[button(*b) for b in row] for row in rows if row])
 
 
-class BadLink(Exception):
-    pass
-
-
-class NoAudio(Exception):
-    pass
-
-
-class ConvertFailed(Exception):
-    pass
-
-
-# ---------- التحميل ----------
-def ffmpeg_paths():
-    """نسخ ffmpeg الموجودة: اللي جاية مع البوت الأول، وبعدها بتاعة السيرفر."""
-    paths = []
+async def db(method, *args, default=None):
+    """قاعدة البيانات لو وقعت، البوت يكمل عادي."""
     try:
-        import imageio_ffmpeg
-        paths.append(imageio_ffmpeg.get_ffmpeg_exe())
-    except (ImportError, RuntimeError):
+        return await asyncio.to_thread(method, *args)
+    except Exception as error:
+        log.warning("قاعدة البيانات: %s: %s", type(error).__name__, str(error)[:200])
+        return default
+
+
+async def edit(message, text, markup=None):
+    try:
+        await message.edit_text(text, reply_markup=markup)
+    except TelegramError:
         pass
-    if shutil.which('ffmpeg'):
-        paths.append(shutil.which('ffmpeg'))
-    return list(dict.fromkeys(paths))
 
 
-def check_public(url):
-    """يمنع اللينكات اللي بتوصل لشبكة السيرفر الداخلية."""
+async def remove(message):
     try:
-        host = urlsplit(url).hostname
-        addresses = {a[4][0] for a in socket.getaddrinfo(host, None)} if host else set()
-    except (OSError, ValueError):
-        addresses = set()
-    if not addresses or not all(ipaddress.ip_address(a.split('%')[0]).is_global for a in addresses):
-        raise BadLink
+        await message.delete()
+    except TelegramError:
+        pass
 
 
-def fetch(url, folder, stop, limit, **extra):
-    """ينزّل لينك واحد ويرجّع (المسار, بيانات الفيديو)."""
-    def watch(d):
-        if stop.is_set():
-            raise Stopped
-        if max(d.get('downloaded_bytes') or 0, d.get('total_bytes') or 0) > limit:
-            raise TooBig
-
-    options = {
-        'outtmpl': os.path.join(folder, '%(format_id)s.%(ext)s'),
-        'noplaylist': True,
-        'playlist_items': '1',
-        'quiet': True,
-        'no_warnings': True,
-        'noprogress': True,
-        'socket_timeout': 30,
-        'http_chunk_size': 10485760,
-        'ffmpeg_location': next(iter(ffmpeg_paths()), None),
-        'progress_hooks': [watch],
-        **extra,
-    }
-    with yt_dlp.YoutubeDL(options) as ydl:
-        info = ydl.extract_info(url, download=True)
-    if info.get('entries') is not None:
-        info = next(iter(info['entries']), None) or {}
-    done = info.get('requested_downloads')
-    if not done:
-        raise yt_dlp.utils.DownloadError('no video in this link')
-    return done[0]['filepath'], info
-
-
-def get_video(url, folder, stop, mode):
-    """يجرّب الجودة المطلوبة، ولو الحجم كبير ينزل للأقل."""
-    for height in QUALITIES[mode]:
-        sub = tempfile.mkdtemp(dir=folder)
-        try:
-            path, info = fetch(url, sub, stop, MAX_BYTES,
-                               format='bv*+ba/b', merge_output_format='mp4',
-                               format_sort=['vcodec:h264', f'res:{height}', 'ext:mp4:m4a'])
-            if os.path.getsize(path) <= MAX_BYTES:
-                return path, info
-        except TooBig:
-            pass
-        shutil.rmtree(sub, ignore_errors=True)
-    raise TooBig
-
-
-def to_mp3(source, out):
-    """يحوّل لـ MP3. يرجّع False لو الملف مفيهوش صوت فعلًا."""
-    problem = 'ffmpeg missing'
-    for ffmpeg in ffmpeg_paths():
-        run = subprocess.run([ffmpeg, '-y', '-nostdin', '-loglevel', 'error', '-i', source,
-                              '-map', '0:a:0', '-b:a', '128k', out], capture_output=True, timeout=180)
-        if run.returncode == 0 and os.path.exists(out) and os.path.getsize(out):
-            if os.path.getsize(out) > MAX_BYTES:
-                raise TooBig
-            return True
-        problem = run.stderr.decode('utf-8', 'replace')[-300:]
-        if 'matches no streams' in problem:
-            return False
-    log.warning("فشل تحويل MP3: %s", problem)
-    raise ConvertFailed
-
-
-def get_audio(url, folder, stop):
-    """يجرّب ملف الصوت، ولو طلع فاضي ياخد الصوت من الفيديو نفسه."""
-    out = os.path.join(folder, 'audio.mp3')
-    error = None
-    for options in ({'format': 'ba/b'},
-                    {'format': 'bv*+ba/b', 'merge_output_format': 'mp4', 'format_sort': ['vcodec:h264', 'res:360']},
-                    {'format': 'b/bv*+ba', 'merge_output_format': 'mp4'}):
-        sub = tempfile.mkdtemp(dir=folder)
-        try:
-            path, info = fetch(url, sub, stop, MAX_AUDIO_SOURCE, **options)
-            if to_mp3(path, out):
-                return out, info
-            error = error or NoAudio()
-        except (ConvertFailed, TooBig) as e:
-            error = error or e
-        except yt_dlp.utils.DownloadError as e:
-            if error is None:
-                raise
-            log.warning("محاولة الصوت التانية فشلت: %s", str(e)[:200])
-        shutil.rmtree(sub, ignore_errors=True)
-    raise error
-
-
-def explain(error):
-    """يحوّل الخطأ لكلام مفهوم للمستخدم."""
-    if isinstance(error, TooBig):
-        return "حجمه أكبر من 50 ميجا حتى بأقل جودة، وتليجرام بيرفضه. جرّب الصوت بس أو فيديو أقصر."
-    if isinstance(error, (asyncio.TimeoutError, subprocess.TimeoutExpired, Stopped)):
-        return "أخد وقت طويل جدًا. جرّب جودة أقل أو فيديو أقصر."
-    if isinstance(error, BadLink):
-        return "اللينك مش مظبوط أو الموقع مش موجود."
-    if isinstance(error, NoAudio):
-        return "الفيديو ده مفيهوش صوت."
-    if isinstance(error, ConvertFailed):
-        return "حصلت مشكلة وأنا بحوّل الصوت. جرّب تاني بعد شوية."
-    text = str(error).lower()
-    for words, answer in (
-        (('not a bot', 'http error 429', 'rate-limit', 'rate limit'), "الموقع رافض التحميل من السيرفر دلوقتي. جرّب بعد شوية."),
-        (('private', 'login', 'log in', 'sign in', 'cookies'), "الفيديو خاص أو محتاج تسجيل دخول، فما أقدرش أوصله."),
-        (('unsupported url',), "الموقع ده مش مدعوم."),
-        (('no video',), "اللينك ده مفيهوش فيديو."),
-        (('not available in your', 'geo'), "الفيديو مش متاح في بلد السيرفر."),
-        (('unavailable', 'removed', 'deleted', 'http error 404', 'not found', 'does not exist'), "الفيديو اتمسح أو اللينك غلط."),
-    ):
-        if any(w in text for w in words):
-            return answer
-    return "حصل خطأ في التحميل. اتأكد إن اللينك شغال وجرّب تاني."
-
-
-# ---------- البوت ----------
-requests_seen = OrderedDict()   # الطلبات المستنية اختيار الجودة
-busy_users = set()
-slots = asyncio.Semaphore(PARALLEL)
-
-
-def remember(user_id, urls):
+def remember(uid, urls):
     key = secrets.token_urlsafe(8)
-    requests_seen[key] = (user_id, urls)
-    while len(requests_seen) > 3000:
-        requests_seen.popitem(last=False)
+    links[key] = (uid, urls)
+    while len(links) > 3000:
+        links.popitem(last=False)
     return key
 
 
-def video_keyboard(user_id, url):
-    rows = [[InlineKeyboardButton("🎵 حمّل الصوت MP3", callback_data=f"a:{remember(user_id, [url])}")]]
-    rows += [[InlineKeyboardButton(text, url=link)] for text, link in BUTTONS]
-    return InlineKeyboardMarkup(rows)
+class Job:
+    def __init__(self):
+        self.stop, self.percent, self.stage = threading.Event(), None, 'download'
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(WELCOME)
+async def follow(job, status, part):
+    """يحدّث نفس الرسالة بنسبة التحميل."""
+    last = None
+    while True:
+        await asyncio.sleep(3)
+        if job.stage == 'shrink':
+            text = T.SHRINKING.format(part=part)
+        elif job.percent is None:
+            continue
+        else:
+            full = job.percent // 10
+            text = f"{T.DOWNLOADING.format(part=part)}\n\n{'▰' * full}{'▱' * (10 - full)}  {job.percent}%"
+        if text != last:
+            last = text
+            await edit(status, text)
 
 
-async def make_qr(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def in_thread(job, work, status=None, part=''):
+    ticker = asyncio.create_task(follow(job, status, part)) if status else None
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(work), JOB_TIMEOUT)
+    finally:
+        job.stop.set()
+        if ticker:
+            ticker.cancel()
+
+
+# ---------- الشاشات ----------
+async def home_screen(uid):
+    state = await db(store.state, uid, default=ON)
+    return T.WELCOME, keyboard(
+        [(T.B_PDF, 'go:pdf'), (T.B_QR, 'go:qr')],
+        [(T.B_HELP, 'go:help')],
+        [(T.B_NOTIFY_OFF if state == MUTED else T.B_NOTIFY_ON, 'go:notify')])
+
+
+def tools_menu():
+    return keyboard([(T.B_TRIM, 't:trim'), (T.B_SPLIT, 't:split')],
+                    [(T.B_SHRINK, 't:shrink'), (T.B_GIF, 't:gif')],
+                    [(T.B_AUDIO, 't:mp3')])
+
+
+def under_video(uid=0, url=None):
+    audio = f'a:{remember(uid, [url])}' if url else 'a:-'
+    return keyboard([(T.B_AUDIO, audio), (T.B_TOOLS, 'v:tools')], *[[b] for b in T.BUTTONS])
+
+
+# ---------- الحماية: الاشتراك والحد اليومي ----------
+async def joined(bot, uid):
+    try:
+        member = await bot.get_chat_member(T.CHANNEL, uid)
+    except TelegramError as error:
+        log.warning("الاشتراك الإجباري: %s", error)
+        return True    # المشكلة من عندنا، ما نوقفش المستخدم
+    return member.status in ('member', 'administrator', 'creator') or getattr(member, 'is_member', False)
+
+
+async def blocked_by(bot, uid):
+    """يرجّع (الرسالة, الزراير) لو المستخدم لازم يستنى، وإلا None."""
+    await db(store.seen, uid)
+    if uid == OWNER:
+        return None
+    if await db(store.get, 'force', default='') == '1' and not await joined(bot, uid):
+        return T.JOIN, keyboard([(T.B_JOIN, f"https://t.me/{T.CHANNEL.lstrip('@')}")], [(T.B_JOINED, 'go:joined')])
+    if await db(store.used_today, uid, default=0) >= T.DAILY_LIMIT:
+        return T.LIMIT.format(limit=T.DAILY_LIMIT), None
+    return None
+
+
+# ---------- الأوامر ----------
+async def start(update: Update, context: Context):
+    context.user_data.clear()
+    await db(store.seen, update.effective_user.id)
+    text, markup = await home_screen(update.effective_user.id)
+    await update.message.reply_text(text, reply_markup=markup)
+
+
+async def show_help(update: Update, context: Context):
+    await update.message.reply_text(T.HELP)
+
+
+async def show_id(update: Update, context: Context):
+    await update.message.reply_text(f"<code>{update.effective_user.id}</code>")
+
+
+async def qr_command(update: Update, context: Context):
     text = update.message.text.partition(' ')[2].strip()
-    if not text:
-        await update.message.reply_text("اكتب اللينك أو الكلام بعد الأمر، مثلًا:\n/qr https://t.me/nouralishraq")
-        return
+    if text:
+        await send_qr(update.message, text)
+    else:
+        context.user_data['wait'] = ('qr',)
+        await update.message.reply_text(T.QR_ASK, reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
+
+
+async def send_qr(message, text):
     if len(text) > 500:
-        await update.message.reply_text("الكلام طويل على الـQR. خليه أقل من 500 حرف.")
+        await message.reply_text(T.QR_LONG)
         return
     image = io.BytesIO()
     segno.make(text, micro=False).save(image, kind='png', scale=12, border=4)
     image.seek(0)
-    await update.message.reply_photo(photo=image, caption="🔳 الـQR جاهز")
+    await message.reply_photo(photo=image, caption=T.QR_READY)
 
 
-async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    message = update.message
-    found = re.findall(r'https?://[^\s<>"]+', message.text or message.caption or '')
-    urls = list(dict.fromkeys(found))
-    if not urls:
-        await message.reply_text("ابعت رابط صحيح يا باشا.")
+async def pdf_command(update: Update, context: Context):
+    status = await update.message.reply_text(T.PDF_START, reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
+    context.user_data['pdf'] = {'files': [], 'status': status, 'lock': asyncio.Lock()}
+
+
+# ---------- الرسائل ----------
+async def on_text(update: Update, context: Context):
+    message, uid = update.message, update.effective_user.id if update.effective_user else 0
+    private = message.chat.type == 'private'
+    text = message.text or message.caption or ''
+    wait = context.user_data.get('wait') if private else None
+    if wait and wait[0] == 'send' and uid == OWNER:
+        await ask_broadcast(message, context)
         return
-    note = f"هاخد أول {MAX_LINKS} لينكات بس.\n" if len(urls) > MAX_LINKS else ""
+    if wait and wait[0] == 'qr':
+        context.user_data.pop('wait')
+        await send_qr(message, text)
+        return
+    if wait and wait[0] == 'trim' and not re.search(r'https?://', text):
+        times = media.parse_range(text)
+        if not times or times[1] - times[0] > 180:
+            await message.reply_text(T.TRIM_LONG if times else T.TRIM_BAD)
+            return
+        context.user_data.pop('wait')
+        status = await message.reply_text(T.WORKING)
+        await run_tool(context.bot, message.chat_id, uid, status, wait[1], 'trim', times)
+        return
+    urls = list(dict.fromkeys(re.findall(r'https?://[^\s<>"]+', text)))
+    if not urls:
+        if private:
+            await message.reply_text(T.NO_LINK)
+        return
+    context.user_data.pop('wait', None)
+    stop = await blocked_by(context.bot, uid)
+    if stop:
+        await message.reply_text(stop[0], reply_markup=stop[1])
+        return
+    note = T.ONLY_FIRST.format(limit=MAX_LINKS) if len(urls) > MAX_LINKS else ''
     urls = urls[:MAX_LINKS]
-    key = remember(message.from_user.id if message.from_user else 0, urls)
-    title = "اختار الجودة:" if len(urls) == 1 else f"عندك {len(urls)} لينكات، اختار الجودة للكل:"
-    await message.reply_text(note + title, reply_markup=quality_keyboard(key))
+    title = T.CHOOSE_ONE if len(urls) == 1 else T.CHOOSE_MANY.format(count=len(urls))
+    await message.reply_text(title + note, reply_markup=quality_menu(remember(uid, urls)))
 
 
-def quality_keyboard(key):
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🎬 أعلى جودة", callback_data=f"h:{key}")],
-        [InlineKeyboardButton("📱 متوسطة", callback_data=f"m:{key}"),
-         InlineKeyboardButton("💾 خفيفة", callback_data=f"l:{key}")],
-        [InlineKeyboardButton("🎵 صوت بس MP3", callback_data=f"a:{key}")],
-    ])
+def quality_menu(key):
+    return keyboard([(T.B_HIGH, f'd:h:{key}')],
+                    [(T.B_MEDIUM, f'd:m:{key}'), (T.B_LOW, f'd:l:{key}')],
+                    [(T.B_AUDIO, f'd:a:{key}')])
 
 
-async def audio_from_sent_video(bot, chat_id, video):
-    """ياخد الصوت من الفيديو اللي اتبعت في الشات نفسه (تليجرام بيسمح لحد 20 ميجا)."""
-    if not video or not video.file_size or video.file_size > 19_000_000:
-        return False
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
-        source, out = os.path.join(folder, 'video.mp4'), os.path.join(folder, 'audio.mp3')
-        try:
-            await (await bot.get_file(video.file_id)).download_to_drive(source, read_timeout=120)
-            if not await asyncio.to_thread(to_mp3, source, out):
-                return False
-        except (TelegramError, ConvertFailed, subprocess.TimeoutExpired) as error:
-            log.warning("الصوت من الشات فشل: %s", type(error).__name__)
-            return False
-        with open(out, 'rb') as f:
-            await bot.send_audio(chat_id, f, title='صوت', filename='audio.mp3', duration=video.duration,
-                                 caption=CAPTION, read_timeout=120, write_timeout=120)
-    return True
+def video_of(message):
+    """الفيديو اللي في الرسالة، سواء فيديو أو GIF أو ملف."""
+    if message is None:
+        return None
+    document = message.document
+    if message.video or message.animation or message.video_note:
+        return message.video or message.animation or message.video_note
+    return document if document and (document.mime_type or '').startswith('video/') else None
 
 
-async def deliver(bot, chat_id, user_id, url, mode):
-    stop = threading.Event()
+def photo_of(message):
+    if message is None:
+        return None
+    if message.photo:
+        return message.photo[-1]
+    document = message.document
+    return document if document and (document.mime_type or '').startswith('image/') else None
+
+
+async def on_media(update: Update, context: Context):
+    message = update.message
+    wait = context.user_data.get('wait')
+    if wait and wait[0] == 'send' and update.effective_user.id == OWNER:
+        await ask_broadcast(message, context)
+        return
+    reply = {'reply_parameters': ReplyParameters(message.message_id, allow_sending_without_reply=True)}
+    if photo_of(message):
+        if context.user_data.get('pdf') or message.media_group_id:
+            await collect_page(message, context)
+        else:
+            await message.reply_text(T.PHOTO, **reply, reply_markup=keyboard(
+                [(T.B_STICKER, 'p:sticker'), (T.B_TO_PDF, 'p:pdf')]))
+    elif video_of(message):
+        await message.reply_text(T.TOOLS, reply_markup=tools_menu(), **reply)
+
+
+# ---------- التحميل ----------
+async def deliver(bot, chat_id, uid, url, mode, status, part):
+    job = Job()
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         def work():
-            check_public(url)
-            return get_audio(url, folder, stop) if mode == 'a' else get_video(url, folder, stop, mode)
+            media.check_public(url)
+            path, info = media.get_audio(url, folder, job) if mode == 'a' else media.get_video(url, folder, job, mode)
+            return path, info, media.probe(path)
 
-        try:
-            path, info = await asyncio.wait_for(asyncio.to_thread(work), timeout=LINK_TIMEOUT)
-        finally:
-            stop.set()
-        limits = {'read_timeout': 120, 'write_timeout': 120}
-        seconds = int(info.get('duration') or 0) or None
+        path, info, (seconds, width, height) = await in_thread(job, work, status, part)
+        await edit(status, T.SENDING.format(part=part))
+        title = html.escape((info.get('title') or '').strip()[:150])
+        facts = [media.clock(seconds)] if seconds else []
+        if mode != 'a' and width:
+            facts.append(f'{min(width, height)}p')
+        facts.append(media.size_text(os.path.getsize(path)))
+        caption = '\n'.join(x for x in (f'<b>{title}</b>' if title else '', '  ·  '.join(facts), '', T.CAPTION) if x or x == '').strip()
+        common = {'caption': caption, 'duration': int(seconds) or None, 'read_timeout': 120, 'write_timeout': 180}
         with open(path, 'rb') as f:
             if mode == 'a':
-                await bot.send_audio(chat_id, f, title=(info.get('title') or 'صوت')[:60], filename='audio.mp3',
-                                     duration=seconds, caption=CAPTION, **limits)
+                await bot.send_audio(chat_id, f, title=(info.get('title') or T.B_AUDIO)[:60], filename='audio.mp3', **common)
             else:
-                await bot.send_video(chat_id, f, caption=CAPTION, reply_markup=video_keyboard(user_id, url),
-                                     duration=seconds, width=info.get('width'), height=info.get('height'),
-                                     supports_streaming=True, **limits)
+                await bot.send_video(chat_id, f, width=width or None, height=height or None, supports_streaming=True,
+                                     reply_markup=under_video(uid, url), **common)
 
 
-async def on_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def on_download(update: Update, context: Context):
     query = update.callback_query
-    mode, _, key = query.data.partition(':')
-    user_id, chat_id = query.from_user.id, update.effective_chat.id
-    owner, urls = requests_seen.get(key, (None, None))
-    if not urls:
-        await query.answer("الطلب ده قديم، ابعت اللينك تاني.", show_alert=True)
+    _, mode, key = query.data.split(':', 2)
+    await download(query, context, mode, key, query.message)
+
+
+async def download(query, context, mode, key, status):
+    uid, bot = query.from_user.id, context.bot
+    owner, urls = links.get(key, (None, None))
+    problem = T.EXPIRED if not urls else T.NOT_YOURS if owner and owner != uid else T.BUSY if uid in busy else None
+    if problem:
+        await query.answer(problem, show_alert=True)
         return
-    if owner and owner != user_id:
-        await query.answer("الطلب ده مش بتاعك 🙂", show_alert=True)
-        return
-    if user_id in busy_users:
-        await query.answer("استنى لما التحميل اللي شغال يخلص.", show_alert=True)
-        return
-    busy_users.add(user_id)
+    busy.add(uid)
     try:
         await query.answer()
-        video = getattr(query.message, 'video', None)
-        waiting = "⏳ جاري تجهيز الصوت..." if mode == 'a' else "⏳ جاري التحميل..."
-        if video:  # زرار الصوت اللي تحت الفيديو
-            status = await context.bot.send_message(chat_id, waiting)
-            async with slots:
-                if await audio_from_sent_video(context.bot, chat_id, video):
-                    await status.delete()
-                    return
-        else:      # قايمة الجودة: نكتب في نفس الرسالة
-            status = query.message
-            try:
-                await status.edit_text(waiting)
-            except TelegramError:
-                status = await context.bot.send_message(chat_id, waiting)
-        failed = []
+        chat_id = query.message.chat.id
+        stop = await blocked_by(bot, uid)
+        if stop:
+            await bot.send_message(chat_id, stop[0], reply_markup=stop[1])
+            return
+        if status is None:
+            status = await bot.send_message(chat_id, T.PREPARING.format(part=''))
+        errors = []
         for number, url in enumerate(urls, 1):
-            if len(urls) > 1:
-                try:
-                    await status.edit_text(f"⏳ جاري تحميل {number} من {len(urls)}...")
-                except TelegramError:
-                    pass
+            part = T.PART.format(number=number, total=len(urls)) if len(urls) > 1 else ''
+            await edit(status, T.PREPARING.format(part=part))
             try:
                 async with slots:
-                    await deliver(context.bot, chat_id, user_id, url, mode)
+                    await deliver(bot, chat_id, uid, url, mode, status, part)
+                await db(store.count, uid)
             except Exception as error:
                 log.warning("فشل التحميل: %s: %s", type(error).__name__, str(error)[:300])
-                failed.append((f"{number}) " if len(urls) > 1 else "") + explain(error))
+                errors.append((f'{number}. ' if part else '') + media.explain(error))
+        if errors:
+            await edit(status, T.FAILED.format(reason='\n'.join(errors)), quality_menu(key))
+        else:
+            await remove(status)
+    finally:
+        busy.discard(uid)
+
+
+# ---------- أدوات الفيديو ----------
+async def on_under_video(update: Update, context: Context):
+    """الزرارين اللي تحت الفيديو: الصوت والأدوات."""
+    query = update.callback_query
+    uid, chat_id = query.from_user.id, query.message.chat.id
+    video = video_of(query.message)
+    if query.data == 'v:tools':
+        await query.answer()
+        await context.bot.send_message(chat_id, T.TOOLS, reply_markup=tools_menu(), reply_parameters=ReplyParameters(
+            query.message.message_id, allow_sending_without_reply=True))
+        return
+    if video and (video.file_size or 0) <= TOOL_BYTES:
+        if uid in busy:
+            await query.answer(T.BUSY, show_alert=True)
+            return
+        await query.answer()
+        status = await context.bot.send_message(chat_id, T.WORKING)
+        await run_tool(context.bot, chat_id, uid, status, video, 'mp3')
+    else:
+        await download(query, context, 'a', query.data[2:], None)
+
+
+async def on_tool(update: Update, context: Context):
+    query = update.callback_query
+    _, name, *rest = query.data.split(':')
+    video = video_of(query.message.reply_to_message)
+    if not video:
+        await query.answer(T.FILE_GONE, show_alert=True)
+        return
+    if query.from_user.id in busy:
+        await query.answer(T.BUSY, show_alert=True)
+        return
+    await query.answer()
+    if (video.file_size or 0) > TOOL_BYTES:
+        await edit(query.message, T.FILE_BIG)
+    elif name == 'menu':
+        context.user_data.pop('wait', None)
+        await edit(query.message, T.TOOLS, tools_menu())
+    elif name == 'trim':
+        context.user_data['wait'] = ('trim', video)
+        await edit(query.message, T.TRIM_ASK, keyboard([(T.B_BACK, 't:menu')]))
+    elif name == 'split' and not rest:
+        await edit(query.message, T.SPLIT_ASK, keyboard(
+            [(T.SPLIT_SECONDS.format(seconds=s), f't:split:{s}') for s in (30, 60, 90)], [(T.B_BACK, 't:menu')]))
+    else:
+        await edit(query.message, T.WORKING)
+        await run_tool(context.bot, query.message.chat.id, query.from_user.id, query.message, video, name,
+                       int(rest[0]) if rest else None)
+
+
+async def run_tool(bot, chat_id, uid, status, video, name, value=None):
+    if uid in busy:
+        await edit(status, T.BUSY)
+        return
+    busy.add(uid)
+    try:
+        stop = await blocked_by(bot, uid)
+        if stop:
+            await edit(status, *stop)
+            return
+        async with slots:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+                source = os.path.join(folder, 'source')
+                await (await bot.get_file(video.file_id)).download_to_drive(source, read_timeout=120)
+                job = {
+                    'trim': lambda: [media.trim(source, folder, *value)],
+                    'split': lambda: media.split(source, folder, value),
+                    'shrink': lambda: [media.shrink(source, folder)],
+                    'gif': lambda: [media.gif(source, folder)],
+                    'mp3': lambda: [media.to_mp3(source, os.path.join(folder, 'audio.mp3'))],
+                }[name]
+
+                def work():
+                    return [(p, media.probe(p)) for p in job()]
+
+                results = await in_thread(Job(), work)
+                for number, (path, (seconds, width, height)) in enumerate(results, 1):
+                    common = {'duration': int(seconds) or None, 'read_timeout': 120, 'write_timeout': 180}
+                    with open(path, 'rb') as f:
+                        if name == 'mp3':
+                            await bot.send_audio(chat_id, f, title=T.B_AUDIO, filename='audio.mp3',
+                                                 caption=T.CAPTION, **common)
+                        elif name == 'gif':
+                            await bot.send_animation(chat_id, f, width=width, height=height, **common)
+                        else:
+                            caption = {
+                                'trim': f'{media.clock(seconds)}  ·  {media.size_text(os.path.getsize(path))}',
+                                'split': T.PART_CAPTION.format(number=number, total=len(results)),
+                                'shrink': T.SHRUNK.format(before=media.size_text(os.path.getsize(source)),
+                                                          after=media.size_text(os.path.getsize(path))),
+                            }[name]
+                            await bot.send_video(chat_id, f, caption=caption, width=width, height=height,
+                                                 supports_streaming=True, **common,
+                                                 reply_markup=None if name == 'split' else under_video())
+        await db(store.count, uid)
+        await remove(status)
+    except media.Problem as error:
+        await edit(status, str(error), tools_menu() if status.reply_to_message else None)
+    except Exception as error:
+        log.warning("أداة %s: %s: %s", name, type(error).__name__, str(error)[:300])
+        slow = isinstance(error, (TimeoutError, subprocess.TimeoutExpired))
+        await edit(status, T.E_SLOW if slow else T.TOOL_FAILED)
+    finally:
+        busy.discard(uid)
+
+
+# ---------- الصور ----------
+async def collect_page(message, context):
+    pdf = context.user_data.setdefault('pdf', {'files': [], 'status': None, 'lock': asyncio.Lock()})
+    photo = photo_of(message)
+    if len(pdf['files']) < MAX_PAGES and (photo.file_size or 0) <= TOOL_BYTES:
+        pdf['files'].append((message.message_id, photo.file_id))
+    async with pdf['lock']:
+        count = len(pdf['files'])
+        if pdf.get('shown') == count and pdf['status']:
+            return
+        pdf['shown'] = count
+        text = T.PDF_FULL if count >= MAX_PAGES else T.PDF_COUNT.format(count=count)
+        markup = keyboard([(T.B_PDF_DONE, 'p:make'), (T.B_CANCEL, 'go:cancel')])
+        if pdf['status']:
+            await edit(pdf['status'], text, markup)
+        else:
+            pdf['status'] = await message.reply_text(text, reply_markup=markup)
+
+
+async def on_photo_tool(update: Update, context: Context):
+    query = update.callback_query
+    uid, bot, status = query.from_user.id, context.bot, query.message
+    name = query.data[2:]
+    photo = photo_of(status.reply_to_message)
+    if name == 'pdf':
+        if not photo:
+            await query.answer(T.FILE_GONE, show_alert=True)
+            return
+        await query.answer()
+        context.user_data['pdf'] = {'files': [], 'status': status, 'lock': asyncio.Lock()}
+        await collect_page(status.reply_to_message, context)
+        return
+    pdf = context.user_data.get('pdf')
+    if name == 'make' and not (pdf and pdf['files']):
+        await query.answer(T.PDF_EMPTY, show_alert=True)
+        return
+    if name == 'sticker' and (not photo or (photo.file_size or 0) > TOOL_BYTES):
+        await query.answer(T.FILE_GONE, show_alert=True)
+        return
+    if uid in busy:
+        await query.answer(T.BUSY, show_alert=True)
+        return
+    busy.add(uid)
+    try:
+        await query.answer()
+        stop = await blocked_by(bot, uid)
+        if stop:
+            await bot.send_message(status.chat.id, stop[0], reply_markup=stop[1])
+            return
+        await edit(status, T.WORKING)
+        async with slots:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+                source = os.path.join(folder, 'image')
+                if name == 'sticker':
+                    await (await bot.get_file(photo.file_id)).download_to_drive(source)
+                    out = await asyncio.to_thread(media.sticker, source, os.path.join(folder, 's.webp'))
+                    with open(out, 'rb') as f:
+                        await bot.send_sticker(status.chat.id, f)
+                else:
+                    context.user_data.pop('pdf', None)
+                    out = os.path.join(folder, 'images.pdf')
+                    for _, file_id in sorted(pdf['files']):
+                        await (await bot.get_file(file_id)).download_to_drive(source)
+                        await asyncio.to_thread(media.add_page, source, out)
+                    with open(out, 'rb') as f:
+                        await bot.send_document(status.chat.id, f, filename='images.pdf', write_timeout=180,
+                                                caption=T.PDF_READY.format(count=len(pdf['files'])))
+        await db(store.count, uid)
+        await remove(status)
+    except Exception as error:
+        log.warning("أداة الصور: %s: %s", type(error).__name__, str(error)[:300])
+        await edit(status, T.TOOL_FAILED)
+    finally:
+        busy.discard(uid)
+
+
+# ---------- التنقل ----------
+async def on_go(update: Update, context: Context):
+    query = update.callback_query
+    uid, page, message = query.from_user.id, query.data[3:], query.message
+    back = keyboard([(T.B_BACK, 'go:home')])
+    if page == 'joined':
+        if not await joined(context.bot, uid):
+            await query.answer(T.JOIN_NOT_YET, show_alert=True)
+            return
+        await query.answer()
+        await edit(message, T.JOIN_THANKS)
+        return
+    if page == 'mute':     # زرار تحت رسالة الإشعارات
+        await db(store.set_state, uid, MUTED)
+        await query.answer(T.NOTIFY_STOPPED, show_alert=True)
         try:
-            if failed:
-                await status.edit_text("⚠️ " + "\n".join(failed),
-                                       reply_markup=None if video else quality_keyboard(key))
-            else:
-                await status.delete()
+            await message.edit_reply_markup(None)
         except TelegramError:
             pass
-    finally:
-        busy_users.discard(user_id)
+        return
+    await query.answer()
+    context.user_data.pop('wait', None)
+    if page == 'notify':
+        await db(store.seen, uid)
+        state = await db(store.state, uid, default=ON)
+        await db(store.set_state, uid, ON if state == MUTED else MUTED)
+    if page in ('home', 'notify'):
+        context.user_data.pop('pdf', None)
+        await edit(message, *await home_screen(uid))
+    elif page == 'help':
+        await edit(message, T.HELP, back)
+    elif page == 'qr':
+        context.user_data['wait'] = ('qr',)
+        await edit(message, T.QR_ASK, back)
+    elif page == 'pdf':
+        context.user_data['pdf'] = {'files': [], 'status': message, 'lock': asyncio.Lock()}
+        await edit(message, T.PDF_START, back)
+    elif page == 'cancel':
+        context.user_data.clear()
+        await edit(message, T.CANCELLED)
 
 
+async def on_old(update: Update, context: Context):
+    await update.callback_query.answer(T.EXPIRED, show_alert=True)
+
+
+# ---------- لوحة المالك ----------
+async def admin_screen():
+    numbers = await db(store.stats, default=dict.fromkeys(('users', 'new', 'active', 'today', 'total'), 0))
+    force = await db(store.get, 'force', default='') == '1'
+    return T.ADMIN.format(warning='' if store.permanent else T.ADMIN_NO_DB, **numbers), keyboard(
+        [(T.B_SEND_ALL, 'o:send'), (T.B_REFRESH, 'o:home')],
+        [(T.B_FORCE_ON if force else T.B_FORCE_OFF, 'o:force')])
+
+
+async def admin(update: Update, context: Context):
+    if OWNER and update.effective_user.id == OWNER:
+        text, markup = await admin_screen()
+        await update.message.reply_text(text, reply_markup=markup)
+
+
+async def ask_broadcast(message, context):
+    context.user_data.pop('wait', None)
+    people = await db(store.audience, default=[])
+    count = len([p for p in people if p != OWNER])
+    if not count:
+        await message.reply_text(T.SEND_NOBODY)
+        return
+    context.user_data['send'] = message.message_id
+    await message.reply_text(T.SEND_CONFIRM.format(count=count), reply_markup=keyboard(
+        [(T.B_SEND_NOW, f'o:go:{message.message_id}'), (T.B_CANCEL, 'go:cancel')]))
+
+
+async def on_admin(update: Update, context: Context):
+    query = update.callback_query
+    if not OWNER or query.from_user.id != OWNER:
+        await query.answer()
+        return
+    page = query.data[2:]
+    if page == 'force':
+        value = '' if await db(store.get, 'force', default='') == '1' else '1'
+        if value:
+            try:
+                await context.bot.get_chat_member(T.CHANNEL, context.bot.id)
+                await context.bot.get_chat_member(T.CHANNEL, OWNER)
+            except TelegramError:
+                await query.answer(T.FORCE_FAIL, show_alert=True)
+                return
+        await db(store.put, 'force', value)
+    await query.answer()
+    if page.startswith('go:'):
+        message_id = context.user_data.pop('send', None)   # قبل الإرسال، عشان الدوسة التانية ما تبعتش مرتين
+        if str(message_id) != page[3:]:
+            await edit(query.message, T.CANCELLED)
+            return
+        await edit(query.message, T.SEND_RUNNING)
+        task = asyncio.create_task(broadcast(context.bot, message_id, query.message))
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+    elif page == 'send':
+        context.user_data['wait'] = ('send',)
+        await edit(query.message, T.SEND_ASK, keyboard([(T.B_BACK, 'o:home')]))
+    else:
+        context.user_data.pop('wait', None)
+        await edit(query.message, *await admin_screen())
+
+
+async def broadcast(bot, message_id, status):
+    sent = gone = failed = 0
+    markup = keyboard([(T.B_STOP_NOTIFY, 'go:mute')])
+    for uid in await db(store.audience, default=[]):
+        if uid == OWNER:
+            continue
+        for _ in range(3):
+            try:
+                await bot.copy_message(uid, OWNER, message_id, reply_markup=markup)
+                sent += 1
+            except RetryAfter as error:
+                wait = error.retry_after
+                await asyncio.sleep(getattr(wait, 'total_seconds', lambda: wait)() + 1)
+                continue
+            except (Forbidden, BadRequest) as error:
+                if isinstance(error, Forbidden) or 'chat not found' in str(error).lower():
+                    await db(store.set_state, uid, BLOCKED)
+                    gone += 1
+                else:
+                    failed += 1
+            except TelegramError:
+                failed += 1    # من غير إعادة، عشان الرسالة ما توصلش مرتين
+            break
+        else:
+            failed += 1
+        await asyncio.sleep(0.06)
+    await edit(status, T.SEND_DONE.format(sent=sent, gone=gone, failed=failed))
+
+
+# ---------- التشغيل ----------
 async def on_error(update, context):
     log.error("خطأ في البوت", exc_info=context.error)
 
 
 async def set_menu(app):
+    commands = [BotCommand('start', 'القائمة الرئيسية'), BotCommand('pdf', 'صور إلى PDF'),
+                BotCommand('qr', 'إنشاء رمز QR'), BotCommand('help', 'طريقة الاستخدام')]
     try:
-        await app.bot.set_my_commands([("start", "طريقة الاستخدام"), ("qr", "عمل QR للينك أو كلام")])
-    except TelegramError:
-        log.warning("ما قدرتش أظبط قايمة الأوامر")
+        await app.bot.set_my_commands(commands)
+        if OWNER:
+            await app.bot.set_my_commands(commands + [BotCommand('admin', 'لوحة التحكم')],
+                                          scope=BotCommandScopeChat(OWNER))
+    except TelegramError as error:
+        log.warning("قائمة الأوامر: %s", error)
+
+
+def build():
+    app = (Application.builder().token(TOKEN).concurrent_updates(16).post_init(set_menu)
+           .defaults(Defaults(parse_mode=ParseMode.HTML, link_preview_options=LinkPreviewOptions(is_disabled=True)))
+           .build())
+    new, private = filters.UpdateType.MESSAGE, filters.ChatType.PRIVATE
+    for name, handler in (('start', start), ('help', show_help), ('id', show_id), ('qr', qr_command),
+                          ('pdf', pdf_command), ('admin', admin)):
+        app.add_handler(CommandHandler(name, handler, filters=new & private))
+    files = filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.VIDEO_NOTE | filters.Document.ALL
+    app.add_handler(MessageHandler(new & private & files & ~filters.CaptionRegex(r'https?://'), on_media))
+    app.add_handler(MessageHandler(new & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_text))
+    for pattern, handler in ((r'^d:[hmla]:', on_download), (r'^(a:|v:tools$)', on_under_video), (r'^t:', on_tool),
+                             (r'^p:', on_photo_tool), (r'^go:', on_go), (r'^o:', on_admin), (r'', on_old)):
+        app.add_handler(CallbackQueryHandler(handler, pattern=pattern))
+    app.add_error_handler(on_error)
+    return app
 
 
 def run_web():
@@ -391,20 +714,11 @@ def run_web():
 
 
 def main():
-    if not TELEGRAM_BOT_TOKEN:
+    if not TOKEN:
         raise SystemExit("ناقص TELEGRAM_BOT_TOKEN في إعدادات الاستضافة (Environment).")
-    # البوت لازم يشتغل في الـ main thread، والصفحة هي اللي في الخلفية
     threading.Thread(target=run_web, daemon=True).start()
-    app = (Application.builder().token(TELEGRAM_BOT_TOKEN)
-           .concurrent_updates(16).post_init(set_menu).build())
-    new = filters.UpdateType.MESSAGE
-    app.add_handler(CommandHandler(["start", "help"], start, filters=new))
-    app.add_handler(CommandHandler("qr", make_qr, filters=new))
-    app.add_handler(MessageHandler(new & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle_link))
-    app.add_handler(CallbackQueryHandler(on_choice, pattern=r'^[hmla]:'))
-    app.add_error_handler(on_error)
     print("البوت بيشتغل...")
-    app.run_polling(drop_pending_updates=True)
+    build().run_polling(drop_pending_updates=True)
 
 
 if __name__ == '__main__':
