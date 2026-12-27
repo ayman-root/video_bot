@@ -1,6 +1,6 @@
 FROM python:3.13-slim-bookworm
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg ghostscript poppler-utils \
+    && apt-get install -y --no-install-recommends ffmpeg ghostscript poppler-utils tesseract-ocr tesseract-ocr-ara libzbar0 \
         fonts-noto-core fonts-hosny-amiri fonts-dejavu-core fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea \
     && (apt-get install -y --no-install-recommends libreoffice-writer-nogui libreoffice-calc-nogui \
             libreoffice-impress-nogui libreoffice-draw-nogui \

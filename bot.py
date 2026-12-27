@@ -14,13 +14,15 @@ import re
 import secrets
 import subprocess
 import threading
+import time
 from collections import OrderedDict
+from urllib.parse import quote
 
 import segno
 from flask import Flask
 from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaDocument,
                       InputMediaPhoto,
-                      LinkPreviewOptions, ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyParameters, Update)
+                      KeyboardButton, LinkPreviewOptions, ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyParameters, Update)
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes, Defaults,
@@ -58,9 +60,24 @@ def home():
 
 
 # ---------- مساعدات ----------
-def button(text, data):
-    return InlineKeyboardButton(text, url=data) if data.startswith('https://') else \
-        InlineKeyboardButton(text, callback_data=data)
+GREEN, BLUE, RED = 'success', 'primary', 'danger'
+
+
+def color(data):
+    """لون الزرار حسب وظيفته: أخضر للأساسي، أزرق للأدوات، أحمر للإلغاء."""
+    if data.startswith(('d:h:', 'go:dl', 'go:joined', 'p:make', 'f:make', 'f:topdf', 'o:go:', 'a:')):
+        return GREEN
+    if data.startswith(('go:cancel', 'go:mute', 'd:a:')):
+        return RED
+    if data in ('go:home', 'o:home', 't:menu', 's:menu', 'f:menu') or data.startswith('o:user'):
+        return None
+    return BLUE
+
+
+def button(text, data, style=''):
+    style = color(data) if style == '' else style
+    return InlineKeyboardButton(text, url=data, style=style) if data.startswith('https://') else \
+        InlineKeyboardButton(text, callback_data=data, style=style)
 
 
 def keyboard(*rows):
@@ -134,20 +151,32 @@ async def in_thread(job, work, status=None, part=''):
 async def home_screen(uid):
     state = await db(store.state, uid, default=ON)
     return T.WELCOME, keyboard(
-        [(T.B_PDF, 'go:pdf'), (T.B_QR, 'go:qr')],
-        [(T.B_HELP, 'go:help')],
-        [(T.B_NOTIFY_OFF if state == MUTED else T.B_NOTIFY_ON, 'go:notify')])
+        [(T.B_DOWNLOAD, 'go:dl')], *sections(),
+        [(T.B_SHARE, share['url'], None), (T.B_CONTACT, 'go:contact', None)],
+        [(T.B_NOTIFY_OFF, 'go:notify', RED) if state == MUTED else (T.B_NOTIFY_ON, 'go:notify', None)])
+
+
+share = {'url': 'https://t.me/'}      # بيتظبط أول ما البوت يعرف يوزره
+
+
+def sections():
+    return ([(T.B_VIDEO, 'go:video'), (T.B_SOUND, 'go:sound')], [(T.B_PHOTO, 'go:photo'), (T.B_FILES, 'go:files')])
 
 
 def tools_menu():
     return keyboard([(T.B_TRIM, 't:trim'), (T.B_SPLIT, 't:split')],
-                    [(T.B_SHRINK, 't:shrink'), (T.B_GIF, 't:gif')],
-                    [(T.B_AUDIO, 't:mp3')])
+                    [(T.B_SHRINK, 't:shrink'), (T.B_SPEED, 't:speed')],
+                    [(T.B_GIF, 't:gif'), (T.B_FRAME, 't:frame')],
+                    [(T.B_MUTE, 't:mute', RED), (T.B_AUDIO, 't:mp3', GREEN)])
+
+
+def sound_menu():
+    return keyboard([(T.B_AUDIO, 's:mp3', GREEN), (T.B_VOICE, 's:voice')], [(T.B_TRIM, 's:trim'), (T.B_FAST, 's:fast')])
 
 
 def under_video(uid=0, url=None):
     audio = f'a:{remember(uid, [url])}' if url else 'a:-'
-    return keyboard([(T.B_AUDIO, audio), (T.B_TOOLS, 'v:tools')], *[[b] for b in T.BUTTONS])
+    return keyboard([(T.B_AUDIO, audio), (T.B_TOOLS, 'v:tools')], *[[(*b, None)] for b in T.BUTTONS])
 
 
 # ---------- الحماية: الاشتراك والحد اليومي ----------
@@ -183,7 +212,7 @@ async def start(update: Update, context: Context):
 
 
 async def show_help(update: Update, context: Context):
-    await update.message.reply_text(T.HELP)
+    await update.message.reply_text(T.HELP, reply_markup=keyboard([(T.B_DOWNLOAD, 'go:dl')], *sections(), [(T.B_BACK, 'go:home')]))
 
 
 async def show_id(update: Update, context: Context):
@@ -225,6 +254,9 @@ async def on_text(update: Update, context: Context):
     if wait and wait[0] == 'send' and uid == OWNER:
         await confirm_send(message, context, wait[1])
         return
+    if wait and wait[0] in ('contact', 'reply'):
+        await pass_message(message, context, wait)
+        return
     if wait and wait[0] == 'who' and uid == OWNER:
         person = await db(store.person, text)
         if not person or person['id'] == OWNER:
@@ -240,13 +272,13 @@ async def on_text(update: Update, context: Context):
         await send_qr(message, text)
         return
     if wait and wait[0] == 'trim' and not re.search(r'https?://', text):
-        times = media.parse_range(text)
-        if not times or times[1] - times[0] > 180:
-            await message.reply_text(T.TRIM_LONG if times else T.TRIM_BAD)
+        times, limit = media.parse_range(text), 10 if wait[2] == 'cut' else 3
+        if not times or times[1] - times[0] > limit * 60:
+            await message.reply_text(T.TRIM_LONG.format(limit=limit) if times else T.TRIM_BAD)
             return
         context.user_data.pop('wait')
         status = await message.reply_text(T.WORKING)
-        await run_tool(context.bot, message.chat_id, uid, status, wait[1], 'trim', times)
+        await run_tool(context.bot, message.chat_id, uid, status, wait[1], wait[2], times)
         return
     if wait and wait[0] == 'pages' and not re.search(r'https?://', text):
         pages = docs.parse_pages(text)
@@ -276,7 +308,7 @@ async def on_text(update: Update, context: Context):
 def quality_menu(key):
     return keyboard([(T.B_HIGH, f'd:h:{key}')],
                     [(T.B_MEDIUM, f'd:m:{key}'), (T.B_LOW, f'd:l:{key}')],
-                    [(T.B_AUDIO, f'd:a:{key}')])
+                    [(T.B_AUDIO, f'd:a:{key}'), (T.B_COVER, f'd:c:{key}', None)])
 
 
 def video_of(message):
@@ -287,6 +319,14 @@ def video_of(message):
     if message.video or message.animation or message.video_note:
         return message.video or message.animation or message.video_note
     return document if document and (document.mime_type or '').startswith('video/') else None
+
+
+def audio_of(message):
+    if message is None:
+        return None
+    document = message.document
+    return message.audio or message.voice or (
+        document if document and (document.mime_type or '').startswith('audio/') else None)
 
 
 def photo_of(message):
@@ -304,15 +344,20 @@ async def on_media(update: Update, context: Context):
     if wait and wait[0] == 'send' and update.effective_user.id == OWNER:
         await confirm_send(message, context, wait[1])
         return
+    if wait and wait[0] in ('contact', 'reply'):
+        await pass_message(message, context, wait)
+        return
     reply = {'reply_parameters': ReplyParameters(message.message_id, allow_sending_without_reply=True)}
     if photo_of(message):
         if context.user_data.get('pdf') or message.media_group_id:
             await collect_page(message, context)
         else:
             await message.reply_text(T.PHOTO, **reply, reply_markup=keyboard(
-                [(T.B_STICKER, 'p:sticker'), (T.B_TO_PDF, 'p:pdf')]))
+                [(T.B_OCR, 'p:ocr', GREEN), (T.B_READ_QR, 'p:qr')], [(T.B_STICKER, 'p:sticker'), (T.B_TO_PDF, 'p:pdf')]))
     elif video_of(message):
         await message.reply_text(T.TOOLS, reply_markup=tools_menu(), **reply)
+    elif audio_of(message):
+        await message.reply_text(T.SOUND, reply_markup=sound_menu(), **reply)
     elif not docs.READY:
         await message.reply_text(T.DOC_OFF)
     elif kind_of(message.document) == '.pdf':
@@ -332,6 +377,8 @@ async def deliver(bot, chat_id, uid, url, mode, status, part):
     with media.workspace() as folder:
         def work():
             media.check_public(url)
+            if mode == 'c':
+                return *media.cover(url, folder), (0, 0, 0)
             path, info = media.get_audio(url, folder, job) if mode == 'a' else media.get_video(url, folder, job, mode)
             return path, info, media.probe(path)
 
@@ -343,6 +390,10 @@ async def deliver(bot, chat_id, uid, url, mode, status, part):
             facts.append(f'{min(width, height)}p')
         facts.append(media.size_text(os.path.getsize(path)))
         caption = '\n'.join(x for x in (f'<b>{title}</b>' if title else '', '  ·  '.join(facts), '', T.CAPTION) if x or x == '').strip()
+        if mode == 'c':
+            with open(path, 'rb') as f:
+                await bot.send_photo(chat_id, f, caption=f'<b>{title}</b>' if title else None, write_timeout=120)
+            return
         common = {'caption': caption, 'duration': int(seconds) or None, 'read_timeout': 120, 'write_timeout': 180}
         with open(path, 'rb') as f:
             if mode == 'a':
@@ -418,8 +469,9 @@ async def on_under_video(update: Update, context: Context):
 
 async def on_tool(update: Update, context: Context):
     query = update.callback_query
-    _, name, *rest = query.data.split(':')
-    video = video_of(query.message.reply_to_message)
+    kind, name, *rest = query.data.split(':')
+    original = query.message.reply_to_message
+    video = audio_of(original) if kind == 's' else video_of(original)
     if not video:
         await query.answer(T.FILE_GONE, show_alert=True)
         return
@@ -431,17 +483,20 @@ async def on_tool(update: Update, context: Context):
         await edit(query.message, T.FILE_BIG)
     elif name == 'menu':
         context.user_data.pop('wait', None)
-        await edit(query.message, T.TOOLS, tools_menu())
+        await edit(query.message, *((T.SOUND, sound_menu()) if kind == 's' else (T.TOOLS, tools_menu())))
     elif name == 'trim':
-        context.user_data['wait'] = ('trim', video)
-        await edit(query.message, T.TRIM_ASK, keyboard([(T.B_BACK, 't:menu')]))
+        context.user_data['wait'] = ('trim', video, 'cut' if kind == 's' else 'trim')
+        await edit(query.message, T.TRIM_ASK.format(limit=10 if kind == 's' else 3), keyboard([(T.B_BACK, f'{kind}:menu')]))
+    elif name == 'speed' and not rest:
+        buttons = [(text, f't:speed:{rate}') for text, rate in T.SPEEDS]
+        await edit(query.message, T.SPEED_ASK, keyboard(buttons[:2], buttons[2:], [(T.B_BACK, 't:menu')]))
     elif name == 'split' and not rest:
         await edit(query.message, T.SPLIT_ASK, keyboard(
             [(T.SPLIT_SECONDS.format(seconds=s), f't:split:{s}') for s in (30, 60, 90)], [(T.B_BACK, 't:menu')]))
     else:
         await edit(query.message, T.WORKING)
         await run_tool(context.bot, query.message.chat.id, query.from_user.id, query.message, video, name,
-                       int(rest[0]) if rest else None)
+                       float(rest[0]) if rest else None)
 
 
 async def run_tool(bot, chat_id, uid, status, video, name, value=None):
@@ -460,10 +515,16 @@ async def run_tool(bot, chat_id, uid, status, video, name, value=None):
                 await (await bot.get_file(video.file_id)).download_to_drive(source, read_timeout=120)
                 job = {
                     'trim': lambda: [media.trim(source, folder, *value)],
-                    'split': lambda: media.split(source, folder, value),
+                    'split': lambda: media.split(source, folder, int(value)),
                     'shrink': lambda: [media.shrink(source, folder)],
                     'gif': lambda: [media.gif(source, folder)],
                     'mp3': lambda: [media.to_mp3(source, os.path.join(folder, 'audio.mp3'))],
+                    'mute': lambda: [media.mute(source, folder)],
+                    'frame': lambda: [media.frame(source, folder)],
+                    'speed': lambda: [media.speed(source, folder, value)],
+                    'voice': lambda: [media.voice(source, folder)],
+                    'cut': lambda: [media.cut_audio(source, folder, *value)],
+                    'fast': lambda: [media.fast_audio(source, folder)],
                 }[name]
 
                 def work():
@@ -473,7 +534,11 @@ async def run_tool(bot, chat_id, uid, status, video, name, value=None):
                 for number, (path, (seconds, width, height)) in enumerate(results, 1):
                     common = {'duration': int(seconds) or None, 'read_timeout': 120, 'write_timeout': 180}
                     with open(path, 'rb') as f:
-                        if name == 'mp3':
+                        if name == 'frame':
+                            await bot.send_photo(chat_id, f, write_timeout=120)
+                        elif name == 'voice':
+                            await bot.send_voice(chat_id, f, **common)
+                        elif name in ('mp3', 'cut', 'fast'):
                             await bot.send_audio(chat_id, f, title=T.B_AUDIO, filename='audio.mp3',
                                                  caption=T.CAPTION, **common)
                         elif name == 'gif':
@@ -481,6 +546,8 @@ async def run_tool(bot, chat_id, uid, status, video, name, value=None):
                         else:
                             caption = {
                                 'trim': f'{media.clock(seconds)}  ·  {media.size_text(os.path.getsize(path))}',
+                                'mute': media.size_text(os.path.getsize(path)),
+                                'speed': f'⚡ {value}x  ·  {media.clock(seconds)}',
                                 'split': T.PART_CAPTION.format(number=number, total=len(results)),
                                 'shrink': T.SHRUNK.format(before=media.size_text(os.path.getsize(source)),
                                                           after=media.size_text(os.path.getsize(path))),
@@ -491,13 +558,57 @@ async def run_tool(bot, chat_id, uid, status, video, name, value=None):
         await db(store.count, uid)
         await remove(status)
     except media.Problem as error:
-        await edit(status, str(error), tools_menu() if status.reply_to_message else None)
+        original = status.reply_to_message
+        await edit(status, str(error), tools_menu() if video_of(original) else sound_menu() if audio_of(original) else None)
     except Exception as error:
         log.warning("أداة %s: %s: %s", name, type(error).__name__, str(error)[:300])
         slow = isinstance(error, (TimeoutError, subprocess.TimeoutExpired))
         await edit(status, T.E_SLOW if slow else T.TOOL_FAILED)
     finally:
         busy.discard(uid)
+
+
+async def send_long(bot, chat_id, head, text):
+    """النص القصير رسالة، والطويل ملف."""
+    if len(text) <= 3000:
+        await bot.send_message(chat_id, f'{head}\n\n<blockquote>{html.escape(text)}</blockquote>')
+    else:
+        await bot.send_document(chat_id, io.BytesIO(text.encode('utf-8-sig')), filename='text.txt', caption=head)
+
+
+# ---------- كلّمنا ----------
+contacts = {}      # آخر رسالة من كل مستخدم، عشان محدش يزعج
+
+
+async def pass_message(message, context, wait):
+    """من المستخدم للمالك، أو رد المالك على المستخدم."""
+    context.user_data.pop('wait', None)
+    bot, user = context.bot, message.from_user
+    if wait[0] == 'reply':
+        if user.id != OWNER:
+            return
+        try:
+            await bot.send_message(wait[1], T.REPLY_HEAD)
+            await bot.copy_message(wait[1], OWNER, message.message_id, reply_markup=keyboard([(T.B_CONTACT, 'go:contact_new')]))
+            await message.reply_text(T.REPLY_DONE)
+        except TelegramError:
+            await message.reply_text(T.REPLY_FAIL)
+        return
+    if time.time() - contacts.get(user.id, 0) < 60:
+        await message.reply_text(T.CONTACT_WAIT)
+        return
+    contacts[user.id] = time.time()
+    if len(contacts) > 5000:
+        contacts.clear()
+    try:
+        await bot.send_message(OWNER, T.CONTACT_NEW.format(
+            name=html.escape(user.full_name), username=f'@{user.username}' if user.username else '', id=user.id))
+        await bot.copy_message(OWNER, message.chat_id, message.message_id,
+                               reply_markup=keyboard([(T.B_REPLY, f'o:reply:{user.id}', GREEN)]))
+        await message.reply_text(T.CONTACT_SENT)
+    except TelegramError as error:
+        log.warning("كلّمنا: %s", error)
+        await message.reply_text(T.CONTACT_OFF)
 
 
 # ---------- الصور ----------
@@ -536,7 +647,7 @@ async def on_photo_tool(update: Update, context: Context):
     if name == 'make' and not (pdf and pdf['files']):
         await query.answer(T.PDF_EMPTY, show_alert=True)
         return
-    if name == 'sticker' and (not photo or (photo.file_size or 0) > TOOL_BYTES):
+    if name in ('sticker', 'ocr', 'qr') and (not photo or (photo.file_size or 0) > TOOL_BYTES):
         await query.answer(T.FILE_GONE, show_alert=True)
         return
     if uid in busy:
@@ -558,6 +669,16 @@ async def on_photo_tool(update: Update, context: Context):
                     out = await asyncio.to_thread(media.sticker, source, os.path.join(folder, 's.webp'))
                     with open(out, 'rb') as f:
                         await bot.send_sticker(status.chat.id, f)
+                elif name in ('ocr', 'qr'):
+                    await (await bot.get_file(photo.file_id)).download_to_drive(source)
+                    if name == 'ocr':
+                        async with office:
+                            text = await asyncio.to_thread(docs.ocr, source)
+                        if len(re.findall(r'\w', text)) < 2:
+                            raise media.Problem(T.OCR_NONE)
+                    else:
+                        text = await asyncio.to_thread(media.read_qr, source)
+                    await send_long(bot, status.chat.id, T.OCR_HEAD if name == 'ocr' else T.QR_FOUND, text)
                 else:
                     context.user_data.pop('pdf', None)
                     out = os.path.join(folder, 'images.pdf')
@@ -569,6 +690,8 @@ async def on_photo_tool(update: Update, context: Context):
                                                 caption=T.PDF_READY.format(count=len(pdf['files'])))
         await db(store.count, uid)
         await remove(status)
+    except media.Problem as error:
+        await edit(status, str(error))
     except Exception as error:
         log.warning("أداة الصور: %s: %s", type(error).__name__, str(error)[:300])
         await edit(status, T.TOOL_FAILED)
@@ -729,8 +852,21 @@ async def on_go(update: Update, context: Context):
         context.user_data.pop('pdf', None)
         context.user_data.pop('merge', None)
         await edit(message, *await home_screen(uid))
-    elif page == 'help':
-        await edit(message, T.HELP, back)
+    elif page in ('dl', 'video', 'sound', 'photo', 'files'):
+        extra = {'photo': [(T.B_PDF, 'go:pdf')], 'files': [(T.B_PDF, 'go:pdf')]}.get(page, [])
+        if page == 'photo':
+            extra.append((T.B_QR, 'go:qr'))
+        await edit(message, {'dl': T.ABOUT_DOWNLOAD, 'video': T.ABOUT_VIDEO, 'sound': T.ABOUT_SOUND,
+                             'photo': T.ABOUT_PHOTO, 'files': T.ABOUT_FILES}[page], keyboard(extra, [(T.B_BACK, 'go:home')]))
+    elif page in ('contact', 'contact_new'):
+        if not OWNER:
+            await edit(message, T.CONTACT_OFF, back)
+            return
+        context.user_data['wait'] = ('contact',)
+        if page == 'contact':
+            await edit(message, T.CONTACT_ASK, back)
+        else:
+            await context.bot.send_message(message.chat.id, T.CONTACT_ASK, reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
     elif page == 'qr':
         context.user_data['wait'] = ('qr',)
         await edit(message, T.QR_ASK, back)
@@ -770,9 +906,9 @@ async def admin_screen():
     numbers = await db(store.stats, default=dict.fromkeys(('users', 'new', 'active', 'today', 'total'), 0))
     force = await db(store.get, 'force', default='') == '1'
     return T.ADMIN.format(warning='' if store.permanent or saved['ready'] else T.ADMIN_NO_DB, **numbers), keyboard(
-        [(T.B_USERS.format(count=numbers['users']), 'o:users:0')],
-        [(T.B_SEND, 'o:send'), (T.B_REFRESH, 'o:home')],
-        [(T.B_FORCE_ON if force else T.B_FORCE_OFF, 'o:force')])
+        [(T.B_USERS.format(count=numbers['users']), 'o:users:0', BLUE)],
+        [(T.B_SEND, 'o:send', GREEN), (T.B_REFRESH, 'o:home', BLUE)],
+        [(T.B_FORCE_ON, 'o:force', GREEN) if force else (T.B_FORCE_OFF, 'o:force', RED)])
 
 
 async def users_screen(page):
@@ -798,13 +934,14 @@ async def user_screen(uid):
 
 
 def owner_keys():
-    return ReplyKeyboardMarkup([[T.K_SEND, T.K_USERS], [T.K_PANEL]], resize_keyboard=True, is_persistent=True)
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(T.K_SEND, style=GREEN), KeyboardButton(T.K_USERS, style=BLUE)], [KeyboardButton(T.K_PANEL, style=RED)]], resize_keyboard=True, is_persistent=True)
 
 
 async def owner_key(message, context, uid):
     """الزراير الثابتة، ومعاها زراير النسخة القديمة اللي لسه ظاهرة عند المستخدمين."""
     text = message.text.strip()
-    old = {'📢 إرسال للجميع': T.K_SEND, '📊 عدد المستخدمين': T.K_USERS, '⬇️ تحميل فيديو (عادي)': 'home',
+    old = {'إرسال رسالة': T.K_SEND, 'عدد المستخدمين': T.K_USERS, 'لوحة التحكم': T.K_PANEL, '📢 إرسال للجميع': T.K_SEND, '📊 عدد المستخدمين': T.K_USERS, '⬇️ تحميل فيديو (عادي)': 'home',
            '⬇ تحميل فيديو (عادي)': 'home'}
     key = old.get(text, text if text in (T.K_SEND, T.K_USERS, T.K_PANEL) else None)
     if not key:
@@ -905,6 +1042,10 @@ async def on_admin(update: Update, context: Context):
             return
         context.user_data['wait'] = ('send', None)
         await edit(message, T.SEND_ASK.format(target=T.TARGET_ALL.format(count=count)), keyboard([(T.B_BACK, 'o:send')]))
+    elif page == 'reply':
+        person = await db(store.person, value) or {'id': int(value), 'name': '', 'username': ''}
+        context.user_data['wait'] = ('reply', int(value))
+        await context.bot.send_message(OWNER, T.REPLY_ASK.format(name=label(person)), reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
     elif page == 'who':
         context.user_data['wait'] = ('who',)
         await edit(message, T.ONE_ASK, keyboard([(T.B_FROM_LIST, 'o:users:0')], [(T.B_BACK, 'o:send')]))
@@ -1023,11 +1164,12 @@ async def sweep():
 
 
 async def set_menu(app):
+    share['url'] = (f"https://t.me/share/url?url={quote(f'https://t.me/{app.bot.username}')}&text={quote(T.SHARE_TEXT)}")
     await load_backup(app.bot)
     for work in (sweep(), keep_saving(app.bot)):
         tasks.add(asyncio.create_task(work))
     commands = [BotCommand('start', 'القائمة الرئيسية'), BotCommand('pdf', 'صور إلى PDF'),
-                BotCommand('qr', 'إنشاء رمز QR'), BotCommand('help', 'طريقة الاستخدام')]
+                BotCommand('qr', 'عمل QR'), BotCommand('help', 'إزاي تستخدم البوت')]
     try:
         await app.bot.set_my_commands(commands)
         if OWNER:
@@ -1046,10 +1188,10 @@ def build():
     for name, handler in (('start', start), ('help', show_help), ('id', show_id), ('qr', qr_command),
                           ('pdf', pdf_command), ('admin', admin)):
         app.add_handler(CommandHandler(name, handler, filters=new & private))
-    files = filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.VIDEO_NOTE | filters.Document.ALL
+    files = filters.AUDIO | filters.VOICE | filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.VIDEO_NOTE | filters.Document.ALL
     app.add_handler(MessageHandler(new & private & files & ~filters.CaptionRegex(r'https?://'), on_media))
     app.add_handler(MessageHandler(new & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_text))
-    for pattern, handler in ((r'^d:[hmla]:', on_download), (r'^(a:|v:tools$)', on_under_video), (r'^t:', on_tool),
+    for pattern, handler in ((r'^d:[hmlac]:', on_download), (r'^(a:|v:tools$)', on_under_video), (r'^[ts]:', on_tool),
                              (r'^p:', on_photo_tool), (r'^f:', on_doc), (r'^go:', on_go), (r'^o:', on_admin), (r'', on_old)):
         app.add_handler(CallbackQueryHandler(handler, pattern=pattern))
     app.add_error_handler(on_error)

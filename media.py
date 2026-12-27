@@ -275,7 +275,96 @@ def gif(source, folder):
                   '-movflags', '+faststart', out=os.path.join(folder, 'gif.mp4'))
 
 
+def mute(source, folder):
+    return ffmpeg('-i', source, '-map', '0:v:0', '-c', 'copy', '-an', '-movflags', '+faststart',
+                  out=os.path.join(folder, 'mute.mp4'))
+
+
+def frame(source, folder):
+    """صورة من نص الفيديو."""
+    return ffmpeg('-ss', f'{probe(source)[0] / 2:.2f}', '-i', source, '-map', '0:v:0', '-frames:v', 1, '-q:v', 2,
+                  out=os.path.join(folder, 'frame.jpg'))
+
+
+def speed(source, folder, rate):
+    if probe(source)[0] / rate > MAX_ENCODE_SECONDS:
+        raise Problem(T.TOO_LONG_TOOL)
+    out = os.path.join(folder, 'speed.mp4')
+    video = ['-i', source, '-map', '0:v:0', '-vf', f'setpts=PTS/{rate},fps=30,{scale(720)}', '-c:v', 'libx264',
+             '-preset', 'veryfast', '-crf', 25, '-pix_fmt', 'yuv420p', '-movflags', '+faststart']
+    try:
+        return ffmpeg(*video, '-map', '0:a:0', '-af', f'atempo={rate}', '-c:a', 'aac', '-b:a', '96k', out=out)
+    except Problem as error:
+        if str(error) != T.E_NO_AUDIO:
+            raise
+        return ffmpeg(*video, out=out)
+
+
+# ---------- أدوات الصوت ----------
+def voice(source, folder):
+    return ffmpeg('-i', source, '-map', '0:a:0', '-c:a', 'libopus', '-b:a', '40k', '-ac', 1, '-ar', 48000,
+                  out=os.path.join(folder, 'voice.ogg'))
+
+
+def cut_audio(source, folder, begin, end):
+    seconds = probe(source)[0]
+    if seconds and begin >= seconds:
+        raise Problem(T.TRIM_OUT.format(duration=clock(seconds)))
+    return ffmpeg('-ss', begin, '-t', end - begin, '-i', source, '-map', '0:a:0', '-c:a', 'libmp3lame', '-b:a', '128k',
+                  out=os.path.join(folder, 'cut.mp3'))
+
+
+def fast_audio(source, folder, rate=1.5):
+    return ffmpeg('-i', source, '-map', '0:a:0', '-af', f'atempo={rate}', '-c:a', 'libmp3lame', '-b:a', '128k',
+                  out=os.path.join(folder, 'fast.mp3'))
+
+
+def cover(url, folder):
+    """صورة غلاف الفيديو من غير ما نحمّله."""
+    with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True, 'noplaylist': True, 'playlist_items': '1',
+                           'socket_timeout': 30, 'logger': logging.getLogger('yt_dlp_quiet')}) as ydl:
+        info = ydl.extract_info(url, download=False, process=True)
+        if info.get('entries') is not None:
+            info = next(iter(info['entries']), None) or {}
+        picture = info.get('thumbnail')
+        if not picture:
+            raise Problem(T.COVER_NONE)
+        check_public(picture)
+        data = ydl.urlopen(picture).read(15_000_000)
+    raw, out = os.path.join(folder, 'raw'), os.path.join(folder, 'cover.jpg')
+    with open(raw, 'wb') as f:
+        f.write(data)
+    with Image.open(raw) as image:
+        image = image.convert('RGB')
+        image.thumbnail((2560, 2560))
+        image.save(out, quality=92)
+    return out, info
+
+
 # ---------- الصور ----------
+def fix_code(text):
+    """المكتبة ساعات بتفتكر العربي القصير صيني، فنرجّعه لأصله."""
+    for name in ('big5', 'cp932'):
+        try:
+            fixed = text.encode(name).decode('utf-8')
+        except UnicodeError:
+            continue
+        if re.search(r'[\u0621-\u064a]', fixed):
+            return fixed
+    return text
+
+
+def read_qr(source):
+    from pyzbar import pyzbar
+    with Image.open(source) as image:
+        image = ImageOps.exif_transpose(image).convert('L')
+        image.thumbnail((2000, 2000))
+        found = [fix_code(c.data.decode('utf-8', 'replace')) for c in pyzbar.decode(image)]
+    if not found:
+        raise Problem(T.QR_NONE)
+    return '\n\n'.join(dict.fromkeys(found))
+
+
 def sticker(source, out):
     with Image.open(source) as image:
         image = ImageOps.exif_transpose(image).convert('RGBA')

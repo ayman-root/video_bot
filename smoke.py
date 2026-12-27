@@ -21,4 +21,9 @@ with media.workspace() as folder:
         docs.compress(pdf, folder)
     except media.Problem as error:
         assert str(error) == docs.T.DOC_SMALL
+    assert docs.is_arabic(docs.ocr(docs.images(pdf, folder)[0])), "قراءة الصور"
+    import segno
+    code = os.path.join(folder, 'qr.png')
+    segno.make("تجربة", micro=False).save(code, scale=8)
+    assert media.read_qr(code) == "تجربة"
 print("كل أدوات الملفات شغالة")

@@ -7,11 +7,16 @@ import subprocess
 import sys
 import tempfile
 
+from PIL import Image, ImageOps
+
 import texts as T
 from media import Problem, WORK, log
+from media import workspace as media_workspace
 
 READY = bool(shutil.which('soffice') and shutil.which('pdftoppm') and shutil.which('gs'))
 OFFICE = {'.doc', '.docx', '.odt', '.rtf', '.txt', '.xls', '.xlsx', '.ods', '.csv', '.ppt', '.pptx', '.odp'}
+OCR = bool(shutil.which('tesseract'))
+MAX_OCR_PAGES = 5
 MAX_WORD_PAGES, MAX_IMAGE_PAGES, MAX_MERGE = 40, 20, 10
 TIMEOUT = 240
 
@@ -26,7 +31,7 @@ def run(args, box):
                 os.chown(path, nobody.pw_uid, nobody.pw_gid)
         who = {'user': nobody.pw_uid, 'group': nobody.pw_gid, 'extra_groups': []}
     done = subprocess.run(args, cwd=box, capture_output=True, timeout=TIMEOUT, **who,
-                          env={'PATH': os.environ.get('PATH', ''), 'HOME': box, 'LANG': 'C.UTF-8', 'TMPDIR': box})
+                          env={'PATH': os.environ.get('PATH', ''), 'HOME': box, 'LANG': 'C.UTF-8', 'TMPDIR': box, 'OMP_THREAD_LIMIT': '1'})
     if done.returncode:
         log.warning("%s: %s", os.path.basename(args[0]), done.stderr.decode('utf-8', 'replace')[-300:])
         raise Problem(T.DOC_FAILED)
@@ -80,6 +85,40 @@ def pdf_text(source):
         return run(['pdftotext', '-enc', 'UTF-8', box.file, '-'], box.path).decode('utf-8', 'replace')
 
 
+def ocr(source):
+    """يقرا الكلام من صورة، عربي وإنجليزي."""
+    if not OCR:
+        raise Problem(T.DOC_OFF)
+    with media_workspace() as folder:
+        ready = os.path.join(folder, 'ready.png')
+        with Image.open(source) as image:
+            image = ImageOps.exif_transpose(image).convert('L')
+            if max(image.size) < 1500:      # الكلام الصغير بيتقرا أحسن لما يكبر
+                image = image.resize((image.width * 2, image.height * 2), Image.Resampling.LANCZOS)
+            image.thumbnail((2600, 2600))
+            image.save(ready)
+        with Box(ready, '.png') as box:
+            text = run(['tesseract', box.file, 'stdout', '-l', 'ara+eng'], box.path).decode('utf-8', 'replace')
+    lines = [re.sub(r'[\u200e\u200f\u202a-\u202e\u2066-\u2069\f]', '', x).strip() for x in text.splitlines()]
+    return re.sub(r'\n{3,}', '\n\n', '\n'.join(lines)).strip()
+
+
+def ocr_pdf(source):
+    """للملفات المصوّرة: كل صفحة تتحول لصورة وتتقري."""
+    if not OCR:
+        raise Problem(T.DOC_SCANNED)
+    if len(open_pdf(source).pages) > MAX_OCR_PAGES:
+        raise Problem(T.DOC_PAGES.format(limit=MAX_OCR_PAGES))
+    with media_workspace() as folder:
+        with Box(source) as box:
+            run(['pdftoppm', '-gray', '-png', '-r', '200', '-scale-to', '2600', box.file, 'page'], box.path)
+            pages = [box.take(n, os.path.join(folder, n)) for n in sorted(os.listdir(box.path)) if n.startswith('page')]
+        text = '\f'.join(ocr(p) for p in pages)
+    if len(text.strip()) < 5:
+        raise Problem(T.OCR_NONE)
+    return text
+
+
 def is_arabic(text):
     arabic = len(re.findall(r'[\u0600-\u06ff\ufb50-\ufdff\ufe70-\ufeff]', text))
     return arabic > 0.2 * max(1, len(re.findall(r'\w', text)))
@@ -127,7 +166,7 @@ def text_word(source, folder):
     open_pdf(source)
     text = pdf_text(source)
     if len(text.strip()) < 5:
-        raise Problem(T.DOC_SCANNED)
+        text = ocr_pdf(source)
     document = Document()
     for number, page in enumerate(text.rstrip('\f\n').split('\f')):
         if number:

@@ -9,3 +9,4 @@ tzdata
 pypdf
 python-docx
 pdf2docx
+pyzbar
