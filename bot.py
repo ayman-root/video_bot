@@ -17,6 +17,7 @@ import secrets
 import subprocess
 import threading
 import time
+import urllib.request
 from collections import OrderedDict
 from urllib.parse import quote
 
@@ -1812,6 +1813,22 @@ async def sweep():
         await asyncio.to_thread(media.clean, 1800)
 
 
+def visit():
+    request = urllib.request.Request(os.environ['RENDER_EXTERNAL_URL'], headers={'User-Agent': 'video-bot-awake'})
+    with urllib.request.urlopen(request, timeout=60) as page:
+        page.read(100)
+
+
+async def stay_awake():
+    """السيرفر المجاني بينام بعد 15 دقيقة من غير زيارات، فالبوت بيزور صفحته كل 5 دقايق."""
+    while os.environ.get('RENDER_EXTERNAL_URL', '').startswith('https://'):
+        await asyncio.sleep(300)
+        try:
+            await asyncio.to_thread(visit)
+        except Exception as error:
+            log.warning("زيارة الصفحة: %s", error)
+
+
 async def set_menu(app):
     share['url'] = (f"https://t.me/share/url?url={quote(f'https://t.me/{app.bot.username}')}&text={quote(T.SHARE_TEXT)}")
     await load_backup(app.bot)
@@ -1819,7 +1836,7 @@ async def set_menu(app):
         await app.bot.do_api_request('setMySettings', api_kwargs={'can_connect_to_business': True})
     except TelegramError as error:
         log.warning("تفعيل التوصيل بالخاص: %s", error)
-    for work in (sweep(), keep_saving(app.bot), close_idle(app.bot)):
+    for work in (sweep(), keep_saving(app.bot), close_idle(app.bot), stay_awake()):
         tasks.add(asyncio.create_task(work))
     commands = [BotCommand('start', 'القائمة الرئيسية'), BotCommand('pdf', 'صور إلى PDF'),
                 BotCommand('phone', 'فحص رقم'), BotCommand('qr', 'عمل QR'), BotCommand('help', 'إزاي تستخدم البوت')]
@@ -1863,7 +1880,7 @@ def main():
         raise SystemExit("ناقص TELEGRAM_BOT_TOKEN في إعدادات الاستضافة (Environment).")
     threading.Thread(target=run_web, daemon=True).start()
     print("البوت بيشتغل...")
-    build().run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+    build().run_polling(drop_pending_updates=False, allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == '__main__':
