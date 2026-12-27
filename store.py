@@ -4,7 +4,7 @@ import os
 import sqlite3
 import tempfile
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 SCHEMA = (
@@ -23,6 +23,7 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
 )
 ON, MUTED, BLOCKED = 0, 1, 2
+CARD = "id, name, username, last_day, total, state"
 
 
 def today():
@@ -127,9 +128,33 @@ class Store:
     def audience(self):
         return [r[0] for r in self.run("SELECT id FROM users WHERE state = 0 ORDER BY id")]
 
-    def people(self, start, count):
-        return self.run("SELECT id, name, username FROM users ORDER BY last_day DESC, joined DESC, id"
-                        " LIMIT ? OFFSET ?", count, start)
+    def people(self, kind, start, count):
+        """(العدد الكلي, صفحة منهم). kind: all / new / active / top / gone."""
+        where, order = {'new': ("joined = ?", "total DESC"), 'active': ("last_day = ?", "used DESC"),
+                        'top': ("total > 0", "total DESC"), 'gone': ("state = 2", "last_day DESC"),
+                        }.get(kind, ("1 = 1", "last_day DESC, joined DESC"))
+        args = (today(),) if '?' in where else ()
+        size = self.run(f"SELECT COUNT(*) FROM users WHERE {where}", *args)[0][0]
+        start = max(0, min(start, (size - 1) // count * count))
+        return size, start, self.run(f"SELECT {CARD} FROM users WHERE {where} ORDER BY {order}, id LIMIT ? OFFSET ?",
+                                     *args, count, start)
+
+    def find(self, text, count):
+        """بحث بجزء من الاسم أو اليوزر، أو بالرقم."""
+        text = text.strip().lstrip('@').lower()[:60]
+        like = '%' + text.replace('!', '!!').replace('%', '!%').replace('_', '!_') + '%'
+        return self.run(f"SELECT {CARD} FROM users WHERE LOWER(name) LIKE ? ESCAPE '!' OR LOWER(username) LIKE ? ESCAPE '!'"
+                        " OR CAST(id AS TEXT) = ? ORDER BY last_day DESC, id LIMIT ?", like, like, text, count) if text else []
+
+    def crowd(self):
+        """أرقام المستخدمين بس."""
+        day, week = today(), (datetime.now(ZoneInfo('Africa/Cairo')) - timedelta(days=6)).strftime('%Y-%m-%d')
+        row = self.run("SELECT COUNT(*), COALESCE(SUM(CASE WHEN joined = ? THEN 1 ELSE 0 END), 0),"
+                       " COALESCE(SUM(CASE WHEN joined >= ? THEN 1 ELSE 0 END), 0),"
+                       " COALESCE(SUM(CASE WHEN last_day = ? THEN 1 ELSE 0 END), 0),"
+                       " COALESCE(SUM(CASE WHEN last_day >= ? THEN 1 ELSE 0 END), 0),"
+                       " COALESCE(SUM(CASE WHEN state = 2 THEN 1 ELSE 0 END), 0) FROM users", day, week, day, week)[0]
+        return dict(zip(('users', 'new', 'new_week', 'active', 'active_week', 'gone'), map(int, row)))
 
     def person(self, who):
         """بالرقم أو باليوزر."""

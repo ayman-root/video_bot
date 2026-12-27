@@ -19,6 +19,7 @@ import threading
 import time
 import urllib.request
 from collections import OrderedDict
+from datetime import date
 from urllib.parse import quote
 
 import segno
@@ -428,6 +429,9 @@ async def on_text(update: Update, context: Context):
         return
     if wait and wait[0] == 'wallet' and message.text:
         await ask_cash(message, context)
+        return
+    if wait and wait[0] == 'find' and uid == OWNER and message.text and not re.search(r'https?://', text):
+        await step(message, *await find_screen(text))      # يفضل مستني، عشان يقدر يبحث تاني على طول
         return
     if wait and wait[0] == 'who' and uid == OWNER:
         person = await db(store.person, text)
@@ -1886,7 +1890,7 @@ async def admin_screen(bot):
     if good or paid:
         warning = T.ADMIN_INVITES.format(good=good, paid=paid, owed=asked + sum(earned(used + new) - earned(used) for used, new in people)) + warning
     return T.ADMIN.format(warning=warning, **numbers), keyboard(
-        [(T.B_USERS.format(count=numbers['users']), 'o:users:0', BLUE)],
+        [(T.B_USERS.format(count=numbers['users']), 'o:count', BLUE)],
         [(T.B_SEND, 'o:send', GREEN), (T.B_REFRESH, 'o:home', BLUE)],
         [(T.B_INV_ON, 'o:invites', GREEN) if await invites_on() else (T.B_INV_OFF, 'o:invites', RED)],
         [(T.B_FORCE_ON, 'o:force', GREEN) if force else (T.B_FORCE_OFF, 'o:force', RED)],
@@ -1895,26 +1899,69 @@ async def admin_screen(bot):
          (T.B_DEL_OFF, 'o:pmdel', RED)] if personal_on else [])
 
 
-async def users_screen(page):
-    count = (await db(store.stats, default={'users': 0}))['users']
-    page = max(0, min(page, (count - 1) // PAGE))
-    rows = [[((name or (f'@{username}' if username else str(uid)))[:40], f'o:user:{uid}')]
-            for uid, name, username in await db(store.people, page * PAGE, PAGE, default=[])]
-    turn = [(T.B_PREV, f'o:users:{page - 1}')] if page else []
-    if (page + 1) * PAGE < count:
-        turn.append((T.B_NEXT, f'o:users:{page + 1}'))
-    return T.USERS.format(count=count) if count else T.USERS_NONE, keyboard(*rows, turn, [(T.B_BACK, 'o:home')])
+async def crowd_screen():
+    """الأرقام بس، والأسامي بزرار لوحدها."""
+    numbers = await db(store.crowd, default=dict.fromkeys(('users', 'new', 'new_week', 'active', 'active_week', 'gone'), 0))
+    return T.CROWD.format(**numbers), keyboard(
+        [(T.B_SHOW_USERS, 'o:users:0', GREEN)], [(T.B_FIND, 'o:find', BLUE)], [(T.B_BACK, 'o:home')])
 
 
-async def user_screen(uid):
+def last_seen(day):
+    try:
+        days = (date.fromisoformat(today()) - date.fromisoformat(day)).days
+    except ValueError:
+        return day
+    return T.DAY_TODAY if days < 1 else T.DAY_YESTERDAY if days == 1 else T.DAY_AGO.format(days=days)
+
+
+def people_cards(rows, start, back):
+    """كارت لكل مستخدم، وزراير بأرقامهم."""
+    lines, keys = [], []
+    for number, (uid, name, username, day, total, state) in enumerate(rows, start + 1):
+        lines.append(T.USERS_LINE.format(
+            number=number, mark='🟢' if state == ON and day == today() else T.USERS_MARKS[state],
+            name=html.escape((name or T.NO_NAME)[:40]), username=f'@{html.escape(username)}' if username else T.NO_USERNAME,
+            total=total, last=last_seen(day)))
+        keys.append((str(number), f'o:user:{uid}:{back}', BLUE))
+    return '\n'.join(lines), [keys[n:n + 4] for n in range(0, len(keys), 4)]
+
+
+async def users_screen(page=0, kind='all'):
+    kind = kind if kind in T.USERS_KINDS else 'all'
+    count, start, rows = await db(store.people, kind, max(0, page) * PAGE, PAGE, default=(0, 0, []))
+    page, pages = start // PAGE, max(1, -(-count // PAGE))
+    lines, keys = people_cards(rows, start, f'{page}:{kind}')
+    turn = [(T.B_PREV, f'o:users:{page - 1}:{kind}', None)] if page else []
+    if pages > 1:
+        turn.append((f'{page + 1} / {pages}', f'o:users:{page}:{kind}', None))
+    if page + 1 < pages:
+        turn.append((T.B_NEXT, f'o:users:{page + 1}:{kind}', None))
+    tabs = [(name, f'o:users:0:{key}', GREEN if key == kind else None) for key, name in T.USERS_KINDS.items()]
+    title = T.USERS_KINDS[kind]
+    text = T.USERS.format(title=title, count=count, lines=lines) if rows else T.USERS_NONE.format(title=title)
+    return text, keyboard(*keys, turn, tabs[:1] + tabs[3:4], tabs[1:3], tabs[4:] + [(T.B_FIND, 'o:find', BLUE)],
+                          [(T.B_BACK, 'o:count', None)])
+
+
+async def find_screen(text):
+    rows = await db(store.find, text, PAGE, default=[])
+    if not rows:
+        return T.FIND_NONE, keyboard([(T.B_BACK, 'o:count', None)])
+    lines, keys = people_cards(rows, 0, '0:all')
+    return T.USERS.format(title=T.FIND_TITLE, count=len(rows), lines=lines), keyboard(
+        *keys, [(T.B_FIND, 'o:find', BLUE)], [(T.B_BACK, 'o:count', None)])
+
+
+async def user_screen(uid, back='0:all'):
+    back = f'o:users:{back}'
     person = await db(store.person, uid)
     if not person:
-        return T.ONE_MISSING, keyboard([(T.B_BACK, 'o:users:0')])
+        return T.ONE_MISSING, keyboard([(T.B_BACK, back)])
     text = T.USER_CARD.format(**{
         **person, 'name': html.escape(person['name'] or T.NO_NAME), 'state': T.USER_STATES[person['state']],
         'username': f"@{html.escape(person['username'])}" if person['username'] else T.NO_USERNAME})
     can = person['state'] == ON and person['id'] != OWNER
-    return text, keyboard([(T.B_MESSAGE_USER, f'o:one:{uid}')] if can else [], [(T.B_BACK, 'o:users:0')])
+    return text, keyboard([(T.B_MESSAGE_USER, f'o:one:{uid}')] if can else [], [(T.B_BACK, back)])
 
 
 def owner_keys():
@@ -1938,7 +1985,7 @@ async def owner_key(message, context, uid):
         if key == T.K_SEND:
             screen = send_screen()
         elif key == T.K_USERS:
-            screen = await users_screen(0)
+            screen = await crowd_screen()
         else:
             screen = await (home_screen(uid) if key == 'home' else admin_screen(context.bot))
         await lock_vault(context.bot, uid)
@@ -2047,9 +2094,16 @@ async def on_admin(update: Update, context: Context):
         context.user_data['wait'] = ('send', person['id'])
         await edit(message, T.SEND_ASK.format(target=label(person)), keyboard([(T.B_BACK, f'o:user:{value}')]))
     elif page == 'users':
-        await edit(message, *await users_screen(int(value)))
+        number, _, kind = value.partition(':')
+        await edit(message, *await users_screen(int(number), kind))
     elif page == 'user':
-        await edit(message, *await user_screen(int(value)))
+        target, _, back = value.partition(':')
+        await edit(message, *await user_screen(int(target), back or '0:all'))
+    elif page == 'count':
+        await edit(message, *await crowd_screen())
+    elif page == 'find':
+        context.user_data['wait'] = ('find',)
+        await edit(message, T.FIND_ASK, keyboard([(T.B_BACK, 'o:count', None)]))
     else:
         await edit(message, *await admin_screen(context.bot))
 
