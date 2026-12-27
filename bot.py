@@ -1882,7 +1882,7 @@ async def in_bot(uid):
 
 
 def visitor_keys(bot):
-    return keyboard([(T.B_PM_JOIN, f'https://t.me/{bot.username}?start=pm', BLUE)], [(T.B_PM_CHECK, 'pm:check', GREEN)])
+    return keyboard([(T.B_PM_JOIN, f'https://t.me/{bot.username}?start=pm', GREEN)])
 
 
 async def back_to_chat(bot, uid):
@@ -1903,7 +1903,7 @@ async def back_to_chat(bot, uid):
 
 
 async def check_visitor(query, bot):
-    """زرار التحقق اللي في الخاص."""
+    """زرار التحقق في الرسايل القديمة اللي اتبعتت قبل ما نشيله."""
     message = query.message
     if query.from_user.id == OWNER or connections.get(message.business_connection_id, True) is None:
         await query.answer()
