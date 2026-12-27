@@ -19,7 +19,7 @@ from collections import OrderedDict
 import segno
 from flask import Flask
 from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
-                      LinkPreviewOptions, ReplyParameters, Update)
+                      LinkPreviewOptions, ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyParameters, Update)
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes, Defaults,
@@ -175,6 +175,8 @@ async def blocked_by(bot, uid):
 async def start(update: Update, context: Context):
     context.user_data.clear()
     await db(store.seen, update.effective_user.id)
+    if OWNER and update.effective_user.id == OWNER:
+        await update.message.reply_text(T.OWNER_HELLO, reply_markup=owner_keys())
     text, markup = await home_screen(update.effective_user.id)
     await update.message.reply_text(text, reply_markup=markup)
 
@@ -216,6 +218,8 @@ async def on_text(update: Update, context: Context):
     message, uid = update.message, update.effective_user.id if update.effective_user else 0
     private = message.chat.type == 'private'
     text = message.text or message.caption or ''
+    if private and message.text and await owner_key(message, context, uid):
+        return
     wait = context.user_data.get('wait') if private else None
     if wait and wait[0] == 'send' and uid == OWNER:
         await confirm_send(message, context, wait[1])
@@ -792,9 +796,48 @@ async def user_screen(uid):
     return text, keyboard([(T.B_MESSAGE_USER, f'o:one:{uid}')] if can else [], [(T.B_BACK, 'o:users:0')])
 
 
-async def admin(update: Update, context: Context):
-    if OWNER and update.effective_user.id == OWNER:
+def owner_keys():
+    return ReplyKeyboardMarkup([[T.K_SEND, T.K_USERS], [T.K_PANEL]], resize_keyboard=True, is_persistent=True)
+
+
+async def owner_key(message, context, uid):
+    """الزراير الثابتة، ومعاها زراير النسخة القديمة اللي لسه ظاهرة عند المستخدمين."""
+    text = message.text.strip()
+    old = {'📢 إرسال للجميع': T.K_SEND, '📊 عدد المستخدمين': T.K_USERS, '⬇️ تحميل فيديو (عادي)': 'home',
+           '⬇ تحميل فيديو (عادي)': 'home'}
+    key = old.get(text, text if text in (T.K_SEND, T.K_USERS, T.K_PANEL) else None)
+    if not key:
+        return False
+    if OWNER and uid == OWNER:
         context.user_data.pop('wait', None)
+        if text in old:
+            await message.reply_text(T.OWNER_HELLO, reply_markup=owner_keys())
+        if key == T.K_SEND:
+            screen = send_screen()
+        elif key == T.K_USERS:
+            screen = await users_screen(0)
+        else:
+            screen = await (home_screen(uid) if key == 'home' else admin_screen())
+        await message.reply_text(screen[0], reply_markup=screen[1])
+        return True
+    if text not in old:
+        return False
+    # مش المالك: نشيل الزراير القديمة من عنده
+    note = T.OWNER_MISSING.format(id=uid) if not OWNER and key != 'home' else T.WELCOME
+    await message.reply_text(note, reply_markup=ReplyKeyboardRemove())
+    return True
+
+
+def send_screen():
+    return T.SEND_WHO, keyboard([(T.B_TO_ALL, 'o:all'), (T.B_TO_ONE, 'o:who')], [(T.B_BACK, 'o:home')])
+
+
+async def admin(update: Update, context: Context):
+    if not OWNER:
+        await update.message.reply_text(T.OWNER_MISSING.format(id=update.effective_user.id))
+    elif update.effective_user.id == OWNER:
+        context.user_data.pop('wait', None)
+        await update.message.reply_text(T.OWNER_HELLO, reply_markup=owner_keys())
         text, markup = await admin_screen()
         await update.message.reply_text(text, reply_markup=markup)
 
@@ -853,7 +896,7 @@ async def on_admin(update: Update, context: Context):
         return
     context.user_data.pop('wait', None)
     if page == 'send':
-        await edit(message, T.SEND_WHO, keyboard([(T.B_TO_ALL, 'o:all'), (T.B_TO_ONE, 'o:who')], [(T.B_BACK, 'o:home')]))
+        await edit(message, *send_screen())
     elif page == 'all':
         count = len(await receivers())
         if not count:
