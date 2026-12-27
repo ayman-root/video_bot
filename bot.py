@@ -249,6 +249,13 @@ async def start(update: Update, context: Context):
     await db(store.seen, update.effective_user.id)
     if OWNER and update.effective_user.id == OWNER:
         await update.message.reply_text(T.OWNER_HELLO, reply_markup=owner_keys())
+    if context.args == ['pm'] and OWNER and update.effective_user.id != OWNER:
+        try:
+            owner = (await context.bot.get_chat(OWNER)).username
+        except TelegramError:
+            owner = None
+        await update.message.reply_text(T.PM_BACK, reply_markup=keyboard(
+            [(T.B_PM_BACK, f'https://t.me/{owner}', GREEN)]) if owner else None)
     text, markup = await home_screen(update.effective_user.id)
     await update.message.reply_text(text, reply_markup=markup)
 
@@ -956,11 +963,12 @@ async def on_old(update: Update, context: Context):
 # ---------- لوحة المالك ----------
 # ---------- الخاص بتاع المالك (Chat Automation) ----------
 prompted = {}     # آخر مرة بعتنا لكل شخص رسالة "ادخل البوت الأول"
-connections = {}  # رقم التوصيلة: هل هي بتاعة المالك
+connections = {}  # رقم التوصيلة: None لو مش بتاعة المالك، وإلا هل مسموح بالمسح
 
 
 async def personal(update: Update, context: Context):
-    """اللي يراسل المالك في الخاص من غير ما يكون في البوت، بيجيله رد يدخل البوت. الرسايل ما بتتمسحش."""
+    """اللي يراسل المالك في الخاص من غير ما يكون في البوت، بيجيله رد يدخل البوت.
+    رسالته بتتنقل للمالك هنا الأول، وبعدها بتتمسح من الشات. الرسايل القديمة ما بنلمسهاش."""
     if update.business_connection:
         await connected(update.business_connection, context.bot)
         raise ApplicationHandlerStop
@@ -970,17 +978,52 @@ async def personal(update: Update, context: Context):
         except Exception as error:
             log.warning("الخاص: %s: %s", type(error).__name__, str(error)[:200])
         raise ApplicationHandlerStop
+    query = update.callback_query
+    if query and query.data == 'pm:check':
+        await check_visitor(query, context.bot)
+        raise ApplicationHandlerStop
     if update.edited_business_message or update.deleted_business_messages:
         raise ApplicationHandlerStop
 
 
+def remember_link(link):
+    mine = bool(OWNER) and link.user.id == OWNER
+    connections[link.id] = bool(link.rights and link.rights.can_delete_all_messages) if mine else None
+    return mine
+
+
+async def in_bot(uid):
+    """هل داس Start ولسه ما قفلش البوت؟ لو مش عارفين نعتبره موجود، عشان ما نضايقش حد."""
+    person = await db(store.person, uid, default=False)
+    return person is False or bool(person) and person['state'] != BLOCKED
+
+
+def visitor_keys(bot):
+    return keyboard([(T.B_PM_JOIN, f'https://t.me/{bot.username}?start=pm', BLUE)], [(T.B_PM_CHECK, 'pm:check', GREEN)])
+
+
+async def check_visitor(query, bot):
+    """زرار التحقق اللي في الخاص."""
+    message = query.message
+    if query.from_user.id == OWNER or connections.get(message.business_connection_id, True) is None:
+        await query.answer()
+    elif not await in_bot(query.from_user.id):
+        await query.answer(T.PM_NOT_YET, show_alert=True)
+    else:
+        await query.answer()
+        await bot.edit_message_text(T.PM_OK, chat_id=message.chat.id, message_id=message.message_id,
+                                    business_connection_id=message.business_connection_id)
+
+
 async def connected(link, bot):
-    connections[link.id] = bool(OWNER) and link.user.id == OWNER
-    if not connections[link.id]:
-        return
     rights = link.rights
+    if not remember_link(link):
+        return
     ready = bool(link.is_enabled and rights and rights.can_reply)
     await db(store.put, 'pm_link', link.id if link.is_enabled else '')
+    if ready and not connections[link.id] and await db(store.get, 'pm_delete', '1', default='') == '1':
+        await bot.send_message(OWNER, T.PM_LINKED_NO_DELETE)
+        return
     text = T.PM_LINKED if ready else T.PM_RIGHTS if link.is_enabled else T.PM_UNLINKED
     await bot.send_message(OWNER, text)
 
@@ -988,24 +1031,48 @@ async def connected(link, bot):
 async def check_personal(message, bot):
     link, user = message.business_connection_id, message.from_user
     if link not in connections:
-        connections[link] = bool(OWNER) and (await bot.get_business_connection(link)).user.id == OWNER
-        if connections[link]:
+        if remember_link(await bot.get_business_connection(link)):
             await db(store.put, 'pm_link', link)
-    if not connections[link] or not user or user.is_bot or user.id == OWNER or message.sender_business_bot \
+    if connections[link] is None or not user or user.is_bot or user.id == OWNER or message.sender_business_bot \
             or message.chat.type != 'private':
         return
     # لو مش متأكدين من بيانات المستخدمين، ما نضايقش حد مشترك أصلًا
     if not (store.permanent or saved['ready']) or await db(store.get, 'pm', '1', default='') != '1':
         return
-    person = await db(store.person, user.id, default=False)
-    if person is False or person and person['state'] != BLOCKED:
+    if await in_bot(user.id):
         return
+    # المسح بعد ما نتأكد إن نسخة وصلت للمالك بس، ولو النوع ما بيتنقلش نسيب الرسالة
+    if connections[link] and await db(store.get, 'pm_delete', '1', default='') == '1' and await relay(bot, message):
+        await bot.delete_business_messages(link, [message.message_id])
     if time.time() - prompted.get(user.id, 0) > 20:
         if len(prompted) > 5000:
             prompted.clear()
         prompted[user.id] = time.time()
-        await bot.send_message(message.chat.id, T.PM_JOIN, business_connection_id=link, reply_markup=keyboard(
-            [(T.B_PM_JOIN, f'https://t.me/{bot.username}?start=pm', GREEN)]))
+        await bot.send_message(message.chat.id, T.PM_JOIN, business_connection_id=link, reply_markup=visitor_keys(bot))
+
+
+async def relay(bot, message):
+    """ينقل الرسالة للمالك جوه البوت. يرجّع True لما توصل فعلًا."""
+    user = message.from_user
+    head = T.PM_NEW.format(name=html.escape(user.full_name), username=f'@{user.username}' if user.username else '', id=user.id)
+    markup = keyboard([(T.B_PM_OPEN, f'https://t.me/{user.username}', BLUE)]) if user.username else None
+    body = html.escape((message.text or message.caption or '')[:3500 if message.text else 700])
+    text = f'{head}\n\n{body}' if body else head
+    if message.text:
+        await bot.send_message(OWNER, text, reply_markup=markup)
+        return True
+    for kind in ('photo', 'animation', 'video', 'voice', 'audio', 'document'):
+        item = getattr(message, kind)
+        if item:
+            file = item[-1] if kind == 'photo' else item
+            await getattr(bot, f'send_{kind}')(OWNER, file.file_id, caption=text, reply_markup=markup)
+            return True
+    for kind in ('sticker', 'video_note'):
+        if getattr(message, kind):
+            await bot.send_message(OWNER, text, reply_markup=markup)
+            await getattr(bot, f'send_{kind}')(OWNER, getattr(message, kind).file_id)
+            return True
+    return False
 
 
 PAGE = 8
@@ -1053,7 +1120,9 @@ async def admin_screen(bot):
         [(T.B_USERS.format(count=numbers['users']), 'o:users:0', BLUE)],
         [(T.B_SEND, 'o:send', GREEN), (T.B_REFRESH, 'o:home', BLUE)],
         [(T.B_FORCE_ON, 'o:force', GREEN) if force else (T.B_FORCE_OFF, 'o:force', RED)],
-        [(T.B_PM_ON, 'o:pm', GREEN) if personal_on else (T.B_PM_OFF, 'o:pm', RED)])
+        [(T.B_PM_ON, 'o:pm', GREEN) if personal_on else (T.B_PM_OFF, 'o:pm', RED)],
+        [(T.B_DEL_ON, 'o:pmdel', GREEN) if await db(store.get, 'pm_delete', '1', default='') == '1' else
+         (T.B_DEL_OFF, 'o:pmdel', RED)] if personal_on else [])
 
 
 async def users_screen(page):
@@ -1162,12 +1231,10 @@ async def on_admin(update: Update, context: Context):
             await edit(message, T.PM_HOW.format(bot=context.bot.username), keyboard([(T.B_BACK, 'o:home')]))
             return
         await db(store.put, 'pm', '' if await db(store.get, 'pm', '1', default='') == '1' else '1')
+    if page == 'pmdel':
+        await db(store.put, 'pm_delete', '' if await db(store.get, 'pm_delete', '1', default='') == '1' else '1')
     if page == 'force':
         turn_on = not await force_on()
-        if turn_on:
-            if not await can_check(context.bot):
-                await query.answer(T.FORCE_FAIL, show_alert=True)
-                return
         await db(store.put, 'force', '1' if turn_on else '')
     await query.answer()
     if page == 'go':
