@@ -74,7 +74,7 @@ def color(data):
         return GREEN
     if data.startswith(('go:cancel', 'go:mute', 'd:a:')):
         return RED
-    if data in ('go:home', 'o:home', 't:menu', 's:menu', 'f:menu') or data.startswith('o:user'):
+    if data in ('go:home', 'o:home', 't:menu', 's:menu', 'f:menu', 'v:home', 'v:back') or data.startswith('o:user'):
         return None
     return BLUE
 
@@ -99,10 +99,64 @@ async def db(method, *args, default=None):
 
 
 async def edit(message, text, markup=None):
+    """يغيّر نفس الرسالة. لو تحت فيديو، الكلام بيتكتب تحت وصفه والأصل بيرجع بعدين."""
     try:
-        await message.edit_text(text, reply_markup=markup)
+        if message.text is None and has_file(message):
+            base = original_caption(message)
+            await message.edit_caption(f'{base}{MARK}\n\n{text}'[:1000] if len(base) > 700 else f'{base}{MARK}\n\n{text}',
+                                       reply_markup=markup)
+        else:
+            await message.edit_text(text, reply_markup=markup)
+    except BadRequest as error:
+        return 'not modified' in str(error).lower()
+    except TelegramError:
+        return False
+    return True
+
+
+MARK = '\u2063'      # علامة مش بتبان، بتفصل وصف الفيديو الأصلي عن كلام الأدوات
+
+
+def has_file(message):
+    return bool(message.video or message.animation or message.audio or message.photo or message.document or message.voice)
+
+
+def original_caption(message):
+    return (message.caption_html or '').split(MARK)[0].rstrip()
+
+
+async def finish(status, markup=None):
+    """بعد ما النتيجة توصل: رسالة الخطوات تختفي، والفيديو يرجع لشكله."""
+    if not has_file(status):
+        await remove(status)
+        return
+    try:
+        await status.edit_caption(original_caption(status) or None, reply_markup=markup or under_video())
     except TelegramError:
         pass
+
+
+panels = {}       # اللوحة الحالية لكل مستخدم: كل الخطوات بتحصل فيها
+
+
+async def panel(bot, uid, text, markup=None, fresh=False, reply_to=None):
+    """يعرض الشاشة في اللوحة الحالية. fresh = لوحة جديدة تحت، والقديمة تتمسح."""
+    old = panels.get(uid)
+    if old and not fresh and not reply_to and await edit(old, text, markup):
+        return old
+    if old:
+        await remove(old)
+    if len(panels) > 20000:
+        panels.clear()
+    panels[uid] = await bot.send_message(uid, text, reply_markup=markup, reply_parameters=ReplyParameters(
+        reply_to, allow_sending_without_reply=True) if reply_to else None)
+    return panels[uid]
+
+
+async def step(message, text, markup=None):
+    """المستخدم كتب المطلوب: كلامه يتمسح، والرد يظهر في نفس اللوحة."""
+    await remove(message)
+    return await panel(message.get_bot(), message.chat_id, text, markup)
 
 
 async def remove(message):
@@ -110,6 +164,10 @@ async def remove(message):
         await message.delete()
     except TelegramError:
         pass
+
+
+def home_key(*rows):
+    return keyboard(*rows, [(T.B_HOME, 'go:home')])
 
 
 def remember(uid, urls):
@@ -153,9 +211,9 @@ async def in_thread(job, work, status=None, part=''):
 
 
 # ---------- الشاشات ----------
-async def home_screen(uid, full=True):
+async def home_screen(uid):
     state = await db(store.state, uid, default=ON)
-    return T.WELCOME if full else T.HOME, keyboard(
+    return T.HOME, keyboard(
         [(T.B_DOWNLOAD, 'go:dl')], *sections(),
         [(T.B_PHONE, 'go:phone'), (T.B_QR, 'go:qr')], [(T.B_CALC, 'go:calc'), (T.B_GUIDE, 'go:guide')],
         [(T.B_SHARE, share['url'], None), (T.B_CONTACT, 'go:contact', None)],
@@ -169,20 +227,22 @@ def sections():
     return ([(T.B_VIDEO, 'go:video'), (T.B_SOUND, 'go:sound')], [(T.B_PHOTO, 'go:photo'), (T.B_FILES, 'go:files')])
 
 
-def tools_menu():
+def tools_menu(back='go:home'):
     return keyboard([(T.B_TRIM, 't:trim'), (T.B_SPLIT, 't:split')],
                     [(T.B_SHRINK, 't:shrink'), (T.B_SPEED, 't:speed')],
                     [(T.B_GIF, 't:gif'), (T.B_FRAME, 't:frame')],
-                    [(T.B_MUTE, 't:mute', RED), (T.B_AUDIO, 't:mp3', GREEN)])
+                    [(T.B_MUTE, 't:mute', RED), (T.B_AUDIO, 't:mp3', GREEN)],
+                    [(T.B_HOME if back == 'go:home' else T.B_BACK, back, None)])
 
 
 def sound_menu():
-    return keyboard([(T.B_AUDIO, 's:mp3', GREEN), (T.B_VOICE, 's:voice')], [(T.B_TRIM, 's:trim'), (T.B_FAST, 's:fast')])
+    return keyboard([(T.B_AUDIO, 's:mp3', GREEN), (T.B_VOICE, 's:voice')], [(T.B_TRIM, 's:trim'), (T.B_FAST, 's:fast')],
+                    [(T.B_HOME, 'go:home')])
 
 
 def under_video(uid=0, url=None):
     audio = f'a:{remember(uid, [url])}' if url else 'a:-'
-    return keyboard([(T.B_AUDIO, audio), (T.B_TOOLS, 'v:tools')], *[[(*b, None)] for b in T.BUTTONS])
+    return keyboard([(T.B_AUDIO, audio), (T.B_TOOLS, 'v:tools')], *[[(*b, None)] for b in T.BUTTONS], [(T.B_HOME, 'go:home')])
 
 
 # ---------- الحماية: الاشتراك والحد اليومي ----------
@@ -213,7 +273,7 @@ async def gate(update: Update, context: Context):
             asked.clear()
         asked[user.id] = time.time()
         text, markup = join_screen()
-        await context.bot.send_message(chat.id, text, reply_markup=markup)
+        await panel(context.bot, user.id, text, markup, fresh=True)
     raise ApplicationHandlerStop
 
 
@@ -247,25 +307,35 @@ async def blocked_by(bot, uid):
 
 
 # ---------- الأوامر ----------
+guides = {}
+greeted = set()      # المالك بيتبعتله زراير التحكم مرة واحدة مع كل تشغيل
+
+
 async def start(update: Update, context: Context):
+    uid, bot = update.effective_user.id, context.bot
     context.user_data.clear()
-    await lock_vault(context.bot, update.effective_user.id)
-    await db(store.seen, update.effective_user.id)
-    if OWNER and update.effective_user.id == OWNER:
+    await lock_vault(bot, uid)
+    await db(store.seen, uid)
+    if OWNER and uid == OWNER and uid not in greeted:
+        greeted.add(uid)
         await update.message.reply_text(T.OWNER_HELLO, reply_markup=owner_keys())
-    if context.args == ['pm'] and OWNER and update.effective_user.id != OWNER:
+    if context.args == ['pm'] and OWNER and uid != OWNER:
         try:
-            owner = (await context.bot.get_chat(OWNER)).username
+            owner = (await bot.get_chat(OWNER)).username
         except TelegramError:
             owner = None
-        await update.message.reply_text(T.PM_BACK, reply_markup=keyboard(
-            [(T.B_PM_BACK, f'https://t.me/{owner}', GREEN)]) if owner else None)
-    text, markup = await home_screen(update.effective_user.id)
-    await update.message.reply_text(text, reply_markup=markup)
+        await panel(bot, uid, T.PM_BACK, home_key([(T.B_PM_BACK, f'https://t.me/{owner}', GREEN)] if owner else []), fresh=True)
+        return
+    if uid in guides:                    # نسخة واحدة من الدليل في الشات
+        await remove(guides.pop(uid))
+    if len(guides) > 20000:
+        guides.clear()
+    guides[uid] = await bot.send_message(uid, T.WELCOME)      # طرق الاستخدام ثابتة فوق، والخانات تحتها
+    await panel(bot, uid, *await home_screen(uid), fresh=True)
 
 
 async def show_help(update: Update, context: Context):
-    await update.message.reply_text(T.HELP, reply_markup=keyboard([(T.B_DOWNLOAD, 'go:dl')], *sections(), [(T.B_BACK, 'go:home')]))
+    await panel(context.bot, update.effective_user.id, T.WELCOME, home_key(), fresh=True)
 
 
 async def show_id(update: Update, context: Context):
@@ -278,42 +348,47 @@ async def qr_command(update: Update, context: Context):
         await send_qr(update.message, text)
     else:
         context.user_data['wait'] = ('qr',)
-        await update.message.reply_text(T.QR_ASK, reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
+        await step(update.message, T.QR_ASK, home_key())
 
 
 async def phone_command(update: Update, context: Context):
     text = update.message.text.partition(' ')[2].strip()
+    context.user_data['wait'] = ('phone',)
     if text:
         await send_phone(update.message, text)
     else:
-        context.user_data['wait'] = ('phone',)
-        await update.message.reply_text(T.PHONE_ASK, reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
+        await step(update.message, T.PHONE_ASK, home_key())
 
 
 async def send_phone(message, text):
-    """بيانات الرقم نفسه بس، والرقم مش بيتحفظ."""
+    """بيانات الرقم نفسه بس، والرقم مش بيتحفظ. ويقدر يكتب رقم تاني على طول."""
     found = phone.check(text[:40])
-    again = InlineKeyboardButton(T.B_AGAIN, callback_data='go:phone')
+    home = [InlineKeyboardButton(T.B_HOME, callback_data='go:home')]
     if not found:
-        await message.reply_text(T.PHONE_BAD, reply_markup=InlineKeyboardMarkup([[again]]))
+        await step(message, T.PHONE_BAD, InlineKeyboardMarkup([home]))
         return
     rows = [[button(T.B_WHATSAPP, f"https://wa.me/{found['full'][1:]}", GREEN)]] if found['mobile'] else []
-    rows.append([InlineKeyboardButton(T.B_COPY, copy_text=CopyTextButton(found['full']), style=BLUE), again])
-    await message.reply_text(T.PHONE_CARD.format(**found), reply_markup=InlineKeyboardMarkup(rows))
+    rows.append([InlineKeyboardButton(T.B_COPY, copy_text=CopyTextButton(found['full']), style=BLUE),
+                 InlineKeyboardButton(T.B_AGAIN, callback_data='go:phone', style=BLUE)])
+    await step(message, T.PHONE_CARD.format(**found), InlineKeyboardMarkup(rows + [home]))
 
 
 async def send_qr(message, text):
     if len(text) > 500:
-        await message.reply_text(T.QR_LONG)
+        await step(message, T.QR_LONG, home_key())
         return
     image = io.BytesIO()
     segno.make(text, micro=False).save(image, kind='png', scale=12, border=4)
     image.seek(0)
-    await message.reply_photo(photo=image, caption=T.QR_READY)
+    await message.get_bot().send_photo(message.chat_id, image, caption=T.QR_READY,
+                                       reply_markup=home_key([(T.B_AGAIN_QR, 'go:qr')]))
+    await remove(message)
+    if message.chat_id in panels:
+        await remove(panels.pop(message.chat_id))
 
 
 async def pdf_command(update: Update, context: Context):
-    status = await update.message.reply_text(T.PDF_START, reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
+    status = await step(update.message, T.PDF_START, home_key())
     context.user_data['pdf'] = {'files': [], 'status': status, 'lock': asyncio.Lock()}
 
 
@@ -340,16 +415,16 @@ async def on_text(update: Update, context: Context):
     if wait and wait[0] == 'who' and uid == OWNER:
         person = await db(store.person, text)
         if not person or person['id'] == OWNER:
-            await message.reply_text(T.ONE_MISSING, reply_markup=keyboard([(T.B_FROM_LIST, 'o:users:0')], [(T.B_BACK, 'o:home')]))
+            await step(message, T.ONE_MISSING, keyboard([(T.B_FROM_LIST, 'o:users:0')], [(T.B_BACK, 'o:send', None)]))
         elif person['state'] != ON:
-            await message.reply_text(T.ONE_OFF)
+            await step(message, T.ONE_OFF, keyboard([(T.B_BACK, 'o:send', None)]))
         else:
             context.user_data['wait'] = ('send', person['id'])
-            await message.reply_text(T.SEND_ASK.format(target=label(person)), reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
+            await step(message, T.SEND_ASK.format(target=label(person)), keyboard([(T.B_BACK, 'o:send', None)]))
         return
     if private and not re.search(r'https?://', text) and (
             wait and wait[0] == 'phone' or not wait and re.fullmatch(r'\+?[\d\s()\-]{8,22}', text.strip())):
-        context.user_data.pop('wait', None)
+        context.user_data['wait'] = ('phone',)
         await send_phone(message, text)
         return
     if wait and wait[0] == 'qr':
@@ -359,41 +434,54 @@ async def on_text(update: Update, context: Context):
     if wait and wait[0] == 'trim' and not re.search(r'https?://', text):
         times, limit = media.parse_range(text), 10 if wait[2] == 'cut' else 3
         if not times or times[1] - times[0] > limit * 60:
-            await message.reply_text(T.TRIM_LONG.format(limit=limit) if times else T.TRIM_BAD)
+            await remove(message)
+            await edit(wait[3], T.TRIM_LONG.format(limit=limit) if times else T.TRIM_BAD,
+                       keyboard([(T.B_BACK, 's:menu' if wait[2] == 'cut' else 't:menu')]))
             return
         context.user_data.pop('wait')
-        status = await message.reply_text(T.WORKING)
-        await run_tool(context.bot, message.chat_id, uid, status, wait[1], wait[2], times)
+        await remove(message)
+        await edit(wait[3], T.WORKING)
+        await run_tool(context.bot, message.chat_id, uid, wait[3], wait[1], wait[2], times)
         return
     if wait and wait[0] == 'pages' and not re.search(r'https?://', text):
         pages = docs.parse_pages(text)
         if not pages:
-            await message.reply_text(T.PAGES_BAD)
+            await remove(message)
+            await edit(wait[2], T.PAGES_BAD, keyboard([(T.B_BACK, 'f:menu')]))
             return
         context.user_data.pop('wait')
-        status = await message.reply_text(T.WORKING)
-        await run_doc(context.bot, message.chat_id, uid, status, [wait[1]], 'pages', pages)
+        await remove(message)
+        await edit(wait[2], T.WORKING)
+        await run_doc(context.bot, message.chat_id, uid, wait[2], [wait[1]], 'pages', pages)
         return
     urls = list(dict.fromkeys(re.findall(r'https?://[^\s<>"]+', text)))
     if not urls:
         if private:
-            await message.reply_text(T.NO_LINK)
+            await panel(context.bot, uid, T.NO_LINK, home_key(), fresh=True)
         return
     context.user_data.pop('wait', None)
     stop = await blocked_by(context.bot, uid)
     if stop:
-        await message.reply_text(stop[0], reply_markup=stop[1])
+        if private:
+            await panel(context.bot, uid, stop[0], stop[1] or home_key(), fresh=True)
+        else:
+            await message.reply_text(stop[0], reply_markup=stop[1])
         return
     note = T.ONLY_FIRST.format(limit=MAX_LINKS) if len(urls) > MAX_LINKS else ''
     urls = urls[:MAX_LINKS]
     title = T.CHOOSE_ONE if len(urls) == 1 else T.CHOOSE_MANY.format(count=len(urls))
-    await message.reply_text(title + note, reply_markup=quality_menu(remember(uid, urls)))
+    key = remember(uid, urls)
+    if private:
+        await panel(context.bot, uid, title + note, quality_menu(key), fresh=True)
+    else:
+        await message.reply_text(title + note, reply_markup=quality_menu(key, home=False))
 
 
-def quality_menu(key):
+def quality_menu(key, home=True):
     return keyboard([(T.B_HIGH, f'd:h:{key}')],
                     [(T.B_MEDIUM, f'd:m:{key}'), (T.B_LOW, f'd:l:{key}')],
-                    [(T.B_AUDIO, f'd:a:{key}'), (T.B_COVER, f'd:c:{key}', None)])
+                    [(T.B_AUDIO, f'd:a:{key}'), (T.B_COVER, f'd:c:{key}', None)],
+                    [(T.B_HOME, 'go:home')] if home else [])
 
 
 def video_of(message):
@@ -435,28 +523,35 @@ async def on_media(update: Update, context: Context):
     if wait and wait[0] in ('contact', 'reply'):
         await pass_message(message, context, wait)
         return
-    reply = {'reply_parameters': ReplyParameters(message.message_id, allow_sending_without_reply=True)}
+    uid, file = update.effective_user.id, message.message_id
+
+    async def show(text, markup, reply=True):
+        await panel(context.bot, uid, text, markup, fresh=True, reply_to=file if reply else None)
+
     if photo_of(message):
         if context.user_data.get('pdf') or message.media_group_id:
             await collect_page(message, context)
         else:
-            await message.reply_text(T.PHOTO, **reply, reply_markup=keyboard(
-                [(T.B_OCR, 'p:ocr', GREEN), (T.B_READ_QR, 'p:qr')], [(T.B_STICKER, 'p:sticker'), (T.B_TO_PDF, 'p:pdf')]))
+            await show(T.PHOTO, photo_menu())
     elif video_of(message):
-        await message.reply_text(T.TOOLS, reply_markup=tools_menu(), **reply)
+        await show(T.TOOLS, tools_menu())
     elif audio_of(message):
-        await message.reply_text(T.SOUND, reply_markup=sound_menu(), **reply)
+        await show(T.SOUND, sound_menu())
     elif not docs.READY:
-        await message.reply_text(T.DOC_OFF)
+        await show(T.DOC_OFF, home_key(), False)
     elif kind_of(message.document) == '.pdf':
         if context.user_data.get('merge'):
             await collect_pdf(message, context)
         else:
-            await message.reply_text(T.DOC_PDF, reply_markup=pdf_menu(), **reply)
+            await show(T.DOC_PDF, pdf_menu())
     elif kind_of(message.document):
-        await message.reply_text(T.DOC_OFFICE, reply_markup=keyboard([(T.B_MAKE_PDF, 'f:topdf')]), **reply)
+        await show(T.DOC_OFFICE, home_key([(T.B_MAKE_PDF, 'f:topdf')]))
     else:
-        await message.reply_text(T.DOC_UNKNOWN)
+        await show(T.DOC_UNKNOWN, home_key(), False)
+
+
+def photo_menu():
+    return home_key([(T.B_OCR, 'p:ocr', GREEN), (T.B_READ_QR, 'p:qr')], [(T.B_STICKER, 'p:sticker'), (T.B_TO_PDF, 'p:pdf')])
 
 
 # ---------- التحميل ----------
@@ -480,12 +575,14 @@ async def deliver(bot, chat_id, uid, url, mode, status, part):
         caption = '\n'.join(x for x in (f'<b>{title}</b>' if title else '', '  ·  '.join(facts), '', T.CAPTION) if x or x == '').strip()
         if mode == 'c':
             with open(path, 'rb') as f:
-                await bot.send_photo(chat_id, f, caption=f'<b>{title}</b>' if title else None, write_timeout=120)
+                await bot.send_photo(chat_id, f, caption=f'<b>{title}</b>' if title else None, write_timeout=120,
+                                     reply_markup=home_key())
             return
         common = {'caption': caption, 'duration': int(seconds) or None, 'read_timeout': 120, 'write_timeout': 180}
         with open(path, 'rb') as f:
             if mode == 'a':
-                await bot.send_audio(chat_id, f, title=(info.get('title') or T.B_AUDIO)[:60], filename='audio.mp3', **common)
+                await bot.send_audio(chat_id, f, title=(info.get('title') or T.B_AUDIO)[:60], filename='audio.mp3',
+                                     reply_markup=home_key(), **common)
             else:
                 await bot.send_video(chat_id, f, width=width or None, height=height or None, supports_streaming=True,
                                      reply_markup=under_video(uid, url), **common)
@@ -510,10 +607,9 @@ async def download(query, context, mode, key, status):
         chat_id = query.message.chat.id
         stop = await blocked_by(bot, uid)
         if stop:
-            await bot.send_message(chat_id, stop[0], reply_markup=stop[1])
+            await edit(status, stop[0], stop[1] or home_key())
             return
-        if status is None:
-            status = await bot.send_message(chat_id, T.PREPARING.format(part=''))
+        under = under_video(uid, urls[0]) if has_file(status) else None
         errors = []
         for number, url in enumerate(urls, 1):
             part = T.PART.format(number=number, total=len(urls)) if len(urls) > 1 else ''
@@ -526,9 +622,9 @@ async def download(query, context, mode, key, status):
                 log.warning("فشل التحميل: %s: %s", type(error).__name__, str(error)[:300])
                 errors.append((f'{number}. ' if part else '') + media.explain(error))
         if errors:
-            await edit(status, T.FAILED.format(reason='\n'.join(errors)), quality_menu(key))
+            await edit(status, T.FAILED.format(reason='\n'.join(errors)), under or quality_menu(key))
         else:
-            await remove(status)
+            await finish(status, under)
     finally:
         busy.discard(uid)
 
@@ -540,26 +636,34 @@ async def on_under_video(update: Update, context: Context):
     uid, chat_id = query.from_user.id, query.message.chat.id
     video = video_of(query.message)
     if query.data == 'v:tools':
+        if video and (video.file_size or 0) > TOOL_BYTES:
+            await query.answer(T.FILE_BIG[:200], show_alert=True)
+            return
         await query.answer()
-        await context.bot.send_message(chat_id, T.TOOLS, reply_markup=tools_menu(), reply_parameters=ReplyParameters(
-            query.message.message_id, allow_sending_without_reply=True))
+        await edit(query.message, T.TOOLS, tools_menu('v:back'))
+        return
+    if query.data == 'v:back':
+        await query.answer()
+        context.user_data.pop('wait', None)
+        await finish(query.message)
         return
     if video and (video.file_size or 0) <= TOOL_BYTES:
         if uid in busy:
             await query.answer(T.BUSY, show_alert=True)
             return
         await query.answer()
-        status = await context.bot.send_message(chat_id, T.WORKING)
-        await run_tool(context.bot, chat_id, uid, status, video, 'mp3')
+        await edit(query.message, T.WORKING)
+        await run_tool(context.bot, chat_id, uid, query.message, video, 'mp3')
     else:
-        await download(query, context, 'a', query.data[2:], None)
+        await download(query, context, 'a', query.data[2:], query.message)
 
 
 async def on_tool(update: Update, context: Context):
     query = update.callback_query
     kind, name, *rest = query.data.split(':')
-    original = query.message.reply_to_message
+    original = query.message if has_file(query.message) else query.message.reply_to_message
     video = audio_of(original) if kind == 's' else video_of(original)
+    main = (T.SOUND, sound_menu()) if kind == 's' else (T.TOOLS, tools_menu('v:back' if original is query.message else 'go:home'))
     if not video:
         await query.answer(T.FILE_GONE, show_alert=True)
         return
@@ -568,12 +672,12 @@ async def on_tool(update: Update, context: Context):
         return
     await query.answer()
     if (video.file_size or 0) > TOOL_BYTES:
-        await edit(query.message, T.FILE_BIG)
+        await edit(query.message, T.FILE_BIG, home_key())
     elif name == 'menu':
         context.user_data.pop('wait', None)
-        await edit(query.message, *((T.SOUND, sound_menu()) if kind == 's' else (T.TOOLS, tools_menu())))
+        await edit(query.message, *main)
     elif name == 'trim':
-        context.user_data['wait'] = ('trim', video, 'cut' if kind == 's' else 'trim')
+        context.user_data['wait'] = ('trim', video, 'cut' if kind == 's' else 'trim', query.message)
         await edit(query.message, T.TRIM_ASK.format(limit=10 if kind == 's' else 3), keyboard([(T.B_BACK, f'{kind}:menu')]))
     elif name == 'speed' and not rest:
         buttons = [(text, f't:speed:{rate}') for text, rate in T.SPEEDS]
@@ -589,13 +693,13 @@ async def on_tool(update: Update, context: Context):
 
 async def run_tool(bot, chat_id, uid, status, video, name, value=None):
     if uid in busy:
-        await edit(status, T.BUSY)
+        await edit(status, T.BUSY, home_key())
         return
     busy.add(uid)
     try:
         stop = await blocked_by(bot, uid)
         if stop:
-            await edit(status, *stop)
+            await edit(status, stop[0], stop[1] or home_key())
             return
         async with slots:
             with media.workspace() as folder:
@@ -623,14 +727,14 @@ async def run_tool(bot, chat_id, uid, status, video, name, value=None):
                     common = {'duration': int(seconds) or None, 'read_timeout': 120, 'write_timeout': 180}
                     with open(path, 'rb') as f:
                         if name == 'frame':
-                            await bot.send_photo(chat_id, f, write_timeout=120)
+                            await bot.send_photo(chat_id, f, write_timeout=120, reply_markup=home_key())
                         elif name == 'voice':
-                            await bot.send_voice(chat_id, f, **common)
+                            await bot.send_voice(chat_id, f, reply_markup=home_key(), **common)
                         elif name in ('mp3', 'cut', 'fast'):
                             await bot.send_audio(chat_id, f, title=T.B_AUDIO, filename='audio.mp3',
-                                                 caption=T.CAPTION, **common)
+                                                 caption=T.CAPTION, reply_markup=home_key(), **common)
                         elif name == 'gif':
-                            await bot.send_animation(chat_id, f, width=width, height=height, **common)
+                            await bot.send_animation(chat_id, f, width=width, height=height, reply_markup=home_key(), **common)
                         else:
                             caption = {
                                 'trim': f'{media.clock(seconds)}  ·  {media.size_text(os.path.getsize(path))}',
@@ -644,24 +748,34 @@ async def run_tool(bot, chat_id, uid, status, video, name, value=None):
                                                  supports_streaming=True, **common,
                                                  reply_markup=None if name == 'split' else under_video())
         await db(store.count, uid)
-        await remove(status)
+        await finish(status)
     except media.Problem as error:
-        original = status.reply_to_message
-        await edit(status, str(error), tools_menu() if video_of(original) else sound_menu() if audio_of(original) else None)
+        await edit(status, str(error), menu_for(status))
     except Exception as error:
         log.warning("أداة %s: %s: %s", name, type(error).__name__, str(error)[:300])
         slow = isinstance(error, (TimeoutError, subprocess.TimeoutExpired))
-        await edit(status, T.E_SLOW if slow else T.TOOL_FAILED)
+        await edit(status, T.E_SLOW if slow else T.TOOL_FAILED, menu_for(status))
     finally:
         busy.discard(uid)
 
 
-async def send_long(bot, chat_id, head, text):
-    """النص القصير رسالة، والطويل ملف."""
+def menu_for(status):
+    """الزراير المناسبة بعد خطأ، عشان يجرّب حاجة تانية من نفس الرسالة."""
+    if has_file(status):
+        return tools_menu('v:back')
+    original = status.reply_to_message
+    return (tools_menu() if video_of(original) else sound_menu() if audio_of(original) else photo_menu() if photo_of(original)
+            else pdf_menu() if original and kind_of(original.document) == '.pdf' else home_key())
+
+
+async def send_long(bot, chat_id, head, text, status):
+    """النص القصير في نفس الرسالة، والطويل ملف."""
     if len(text) <= 3000:
-        await bot.send_message(chat_id, f'{head}\n\n<blockquote>{html.escape(text)}</blockquote>')
-    else:
-        await bot.send_document(chat_id, io.BytesIO(text.encode('utf-8-sig')), filename='text.txt', caption=head)
+        await edit(status, f'{head}\n\n<blockquote>{html.escape(text)}</blockquote>', home_key())
+        return True
+    await bot.send_document(chat_id, io.BytesIO(text.encode('utf-8-sig')), filename='text.txt', caption=head,
+                            reply_markup=home_key())
+    return False
 
 
 # ---------- كلّمنا ----------
@@ -678,12 +792,12 @@ async def pass_message(message, context, wait):
         try:
             await bot.send_message(wait[1], T.REPLY_HEAD)
             await bot.copy_message(wait[1], OWNER, message.message_id, reply_markup=keyboard([(T.B_CONTACT, 'go:contact_new')]))
-            await message.reply_text(T.REPLY_DONE)
+            await panel(bot, user.id, T.REPLY_DONE, home_key(), fresh=True)
         except TelegramError:
-            await message.reply_text(T.REPLY_FAIL)
+            await panel(bot, user.id, T.REPLY_FAIL, home_key(), fresh=True)
         return
     if time.time() - contacts.get(user.id, 0) < 60:
-        await message.reply_text(T.CONTACT_WAIT)
+        await panel(bot, user.id, T.CONTACT_WAIT, home_key(), fresh=True)
         return
     contacts[user.id] = time.time()
     if len(contacts) > 5000:
@@ -693,10 +807,10 @@ async def pass_message(message, context, wait):
             name=html.escape(user.full_name), username=f'@{user.username}' if user.username else '', id=user.id))
         await bot.copy_message(OWNER, message.chat_id, message.message_id,
                                reply_markup=keyboard([(T.B_REPLY, f'o:reply:{user.id}', GREEN)]))
-        await message.reply_text(T.CONTACT_SENT)
+        await panel(bot, user.id, T.CONTACT_SENT, home_key(), fresh=True)
     except TelegramError as error:
         log.warning("كلّمنا: %s", error)
-        await message.reply_text(T.CONTACT_OFF)
+        await panel(bot, user.id, T.CONTACT_OFF, home_key(), fresh=True)
 
 
 # ---------- الصور ----------
@@ -705,17 +819,17 @@ async def collect_page(message, context):
     photo = photo_of(message)
     if len(pdf['files']) < MAX_PAGES and (photo.file_size or 0) <= TOOL_BYTES:
         pdf['files'].append((message.message_id, photo.file_id))
+    count = len(pdf['files'])
+    await asyncio.sleep(SETTLE)           # الألبوم بيوصل صورة صورة، فنستنى آخر واحدة ونكتب مرة
     async with pdf['lock']:
-        count = len(pdf['files'])
-        if pdf.get('shown') == count and pdf['status']:
+        if len(pdf['files']) != count or pdf.get('shown') == count:
             return
         pdf['shown'] = count
         text = T.PDF_FULL if count >= MAX_PAGES else T.PDF_COUNT.format(count=count)
-        markup = keyboard([(T.B_PDF_DONE, 'p:make'), (T.B_CANCEL, 'go:cancel')])
-        if pdf['status']:
-            await edit(pdf['status'], text, markup)
-        else:
-            pdf['status'] = await message.reply_text(text, reply_markup=markup)
+        pdf['status'] = await panel(context.bot, message.chat_id, text, home_key([(T.B_PDF_DONE, 'p:make')]), fresh=True)
+
+
+SETTLE = 0.8
 
 
 async def on_photo_tool(update: Update, context: Context):
@@ -746,7 +860,7 @@ async def on_photo_tool(update: Update, context: Context):
         await query.answer()
         stop = await blocked_by(bot, uid)
         if stop:
-            await bot.send_message(status.chat.id, stop[0], reply_markup=stop[1])
+            await edit(status, stop[0], stop[1] or home_key())
             return
         await edit(status, T.WORKING)
         async with slots:
@@ -756,7 +870,7 @@ async def on_photo_tool(update: Update, context: Context):
                     await (await bot.get_file(photo.file_id)).download_to_drive(source)
                     out = await asyncio.to_thread(media.sticker, source, os.path.join(folder, 's.webp'))
                     with open(out, 'rb') as f:
-                        await bot.send_sticker(status.chat.id, f)
+                        await bot.send_sticker(status.chat.id, f, reply_markup=home_key())
                 elif name in ('ocr', 'qr'):
                     await (await bot.get_file(photo.file_id)).download_to_drive(source)
                     if name == 'ocr':
@@ -766,7 +880,9 @@ async def on_photo_tool(update: Update, context: Context):
                             raise media.Problem(T.OCR_NONE)
                     else:
                         text = await asyncio.to_thread(media.read_qr, source)
-                    await send_long(bot, status.chat.id, T.OCR_HEAD if name == 'ocr' else T.QR_FOUND, text)
+                    if await send_long(bot, status.chat.id, T.OCR_HEAD if name == 'ocr' else T.QR_FOUND, text, status):
+                        await db(store.count, uid)
+                        return
                 else:
                     context.user_data.pop('pdf', None)
                     out = os.path.join(folder, 'images.pdf')
@@ -774,15 +890,15 @@ async def on_photo_tool(update: Update, context: Context):
                         await (await bot.get_file(file_id)).download_to_drive(source)
                         await asyncio.to_thread(media.add_page, source, out)
                     with open(out, 'rb') as f:
-                        await bot.send_document(status.chat.id, f, filename='images.pdf', write_timeout=180,
+                        await bot.send_document(status.chat.id, f, filename='images.pdf', write_timeout=180, reply_markup=home_key(),
                                                 caption=T.PDF_READY.format(count=len(pdf['files'])))
         await db(store.count, uid)
         await remove(status)
     except media.Problem as error:
-        await edit(status, str(error))
+        await edit(status, str(error), menu_for(status))
     except Exception as error:
         log.warning("أداة الصور: %s: %s", type(error).__name__, str(error)[:300])
-        await edit(status, T.TOOL_FAILED)
+        await edit(status, T.TOOL_FAILED, menu_for(status))
     finally:
         busy.discard(uid)
 
@@ -790,7 +906,7 @@ async def on_photo_tool(update: Update, context: Context):
 # ---------- الملفات ----------
 def pdf_menu():
     return keyboard([(T.B_WORD, 'f:word'), (T.B_TEXT, 'f:text')], [(T.B_IMAGES, 'f:images'), (T.B_COMPRESS, 'f:compress')],
-                    [(T.B_PAGES, 'f:pages'), (T.B_MERGE, 'f:merge')])
+                    [(T.B_PAGES, 'f:pages'), (T.B_MERGE, 'f:merge')], [(T.B_HOME, 'go:home')])
 
 
 def kind_of(document):
@@ -807,13 +923,14 @@ async def collect_pdf(message, context):
     merge = context.user_data['merge']
     if len(merge['files']) < docs.MAX_MERGE and (message.document.file_size or 0) <= TOOL_BYTES:
         merge['files'].append((message.message_id, message.document))
+    count = len(merge['files'])
+    await asyncio.sleep(SETTLE)
     async with merge['lock']:
-        count = len(merge['files'])
-        if merge.get('shown') == count:
+        if len(merge['files']) != count or merge.get('shown') == count:
             return
         merge['shown'] = count
-        await edit(merge['status'], T.MERGE_COUNT.format(count=count, limit=docs.MAX_MERGE),
-                   keyboard([(T.B_MERGE_DONE, 'f:make'), (T.B_CANCEL, 'go:cancel')]))
+        merge['status'] = await panel(context.bot, message.chat_id, T.MERGE_COUNT.format(count=count, limit=docs.MAX_MERGE),
+                                      home_key([(T.B_MERGE_DONE, 'f:make')]), fresh=True)
 
 
 async def on_doc(update: Update, context: Context):
@@ -833,12 +950,12 @@ async def on_doc(update: Update, context: Context):
         return
     await query.answer()
     if name != 'make' and (document.file_size or 0) > TOOL_BYTES:
-        await edit(status, T.FILE_BIG.split('\n')[0])
+        await edit(status, T.FILE_BIG.split('\n')[0], home_key())
     elif name == 'menu':
         context.user_data.pop('wait', None)
         await edit(status, T.DOC_PDF, pdf_menu())
     elif name == 'pages':
-        context.user_data['wait'] = ('pages', document)
+        context.user_data['wait'] = ('pages', document, status)
         await edit(status, T.PAGES_ASK, keyboard([(T.B_BACK, 'f:menu')]))
     elif name == 'merge':
         context.user_data['merge'] = {'files': [], 'status': status, 'lock': asyncio.Lock()}
@@ -854,13 +971,13 @@ async def on_doc(update: Update, context: Context):
 
 async def run_doc(bot, chat_id, uid, status, files, name, value=None):
     if uid in busy:
-        await edit(status, T.BUSY)
+        await edit(status, T.BUSY, home_key())
         return
     busy.add(uid)
     try:
         stop = await blocked_by(bot, uid)
         if stop:
-            await edit(status, *stop)
+            await edit(status, stop[0], stop[1] or home_key())
             return
         stem = re.sub(r'[^\w\- ]', '', os.path.splitext(files[0].file_name or '')[0]).strip()[:60] or 'file'
         async with office:
@@ -896,16 +1013,16 @@ async def run_doc(bot, chat_id, uid, status, files, name, value=None):
                     if os.path.getsize(result) > media.MAX_BYTES:
                         raise media.Problem(T.E_BIG)
                     with open(result, 'rb') as f:
-                        await bot.send_document(chat_id, f, filename=stem + os.path.splitext(result)[1], caption=note,
+                        await bot.send_document(chat_id, f, filename=stem + os.path.splitext(result)[1], caption=note, reply_markup=home_key(),
                                                 read_timeout=120, write_timeout=180)
         await db(store.count, uid)
         await remove(status)
     except media.Problem as error:
-        await edit(status, str(error))
+        await edit(status, str(error), menu_for(status))
     except Exception as error:
         log.warning("أداة الملفات %s: %s: %s", name, type(error).__name__, str(error)[:300])
         slow = isinstance(error, (TimeoutError, subprocess.TimeoutExpired))
-        await edit(status, T.E_SLOW if slow else T.DOC_FAILED)
+        await edit(status, T.E_SLOW if slow else T.DOC_FAILED, menu_for(status))
     finally:
         busy.discard(uid)
 
@@ -932,18 +1049,17 @@ async def on_calc(message, context, wait, text):
         await reset_code(message, context, typed)
         return
     if lock and text.strip() in T.VAULT_WORDS:
-        await message.reply_text(T.VAULT_HAVE)
+        await step(message, T.VAULT_HAVE, home_key())
         return
     if lock and text.strip() in T.VAULT_FORGOT_WORDS:
         await start_reset(message, context)
         return
     if text.strip() in T.VAULT_WORDS:
-        await remove(message)
         if not (store.permanent or saved['ready']):
-            await message.chat.send_message(T.VAULT_OFF)
+            await step(message, T.VAULT_OFF, home_key())
             return
         context.user_data['wait'] = ('pin', None, None)
-        await message.chat.send_message(T.VAULT_NEW, reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
+        await step(message, T.VAULT_NEW, home_key())
         return
     if lock and re.fullmatch(r'\d{6,16}', typed):
         recent = [t for t in wrong_pins.get(uid, []) if time.time() - t < 3600]
@@ -957,36 +1073,35 @@ async def on_calc(message, context, wait, text):
                 await open_vault(bot, uid, key)
                 return
     result = vault.calculate(text)
-    await message.reply_text(T.CALC_RESULT.format(text=html.escape(text.strip()[:120]), result=result) if result else T.CALC_BAD)
+    await step(message, T.CALC_RESULT.format(text=html.escape(text.strip()[:120]), result=result) if result else T.CALC_BAD, home_key())
 
 
 async def new_pin(message, context, wait, typed):
     """رقم سري جديد: لخزنة جديدة، أو تغيير لخزنة مفتوحة."""
     uid, (_, first, key) = message.from_user.id, wait
-    await remove(message)
     if not re.fullmatch(r'\d{6,16}', typed):
-        await message.chat.send_message(T.VAULT_PIN_BAD)
+        await step(message, T.VAULT_PIN_BAD, home_key())
         return
     if first is None:
         context.user_data['wait'] = ('pin', typed, key)
-        await message.chat.send_message(T.VAULT_AGAIN)
+        await step(message, T.VAULT_AGAIN, home_key())
         return
     if first != typed:
         context.user_data['wait'] = ('pin', None, key)
-        await message.chat.send_message(T.VAULT_DIFFERENT)
+        await step(message, T.VAULT_DIFFERENT, home_key())
         return
     context.user_data.pop('wait', None)
-    if key is None and await asyncio.to_thread(store.vault_lock, uid):
+    new = key is None
+    if new and await asyncio.to_thread(store.vault_lock, uid):
         return
     key = key or os.urandom(32)
     await asyncio.to_thread(store.set_vault_lock, uid, await asyncio.to_thread(vault.wrap, typed, key))
     await save_backup(context.bot)
-    await message.chat.send_message(T.VAULT_READY)
-    await open_vault(context.bot, uid, key)
-    if vault.SECRET and not await db(store.rescue, uid, default=True):
-        note = await message.chat.send_message(T.RESCUE_ASK, reply_markup=keyboard(
-            [(T.B_RESCUE_YES, 'v:rescue', GREEN)], [(T.B_RESCUE_NO, 'v:norescue', None)]))
-        open_vaults[uid]['shown'].append(note.message_id)
+    await remove(message)
+    await open_vault(context.bot, uid, key, T.VAULT_READY if new else T.VAULT_CHANGED)
+    if new and vault.SECRET:
+        await edit(open_vaults[uid]['menu'], f'{T.VAULT_READY}\n\n{T.RESCUE_ASK}', keyboard(
+            [(T.B_RESCUE_YES, 'v:rescue', GREEN)], [(T.B_RESCUE_NO, 'v:home', None)]))
 
 
 # ---------- استرجاع الرقم السري ----------
@@ -1005,27 +1120,32 @@ async def contact_shared(update: Update, context: Context):
         return
     await remove(message)
     if contact.user_id != uid:
-        await message.chat.send_message(T.RESCUE_WRONG)
+        await edit(session['menu'], T.RESCUE_WRONG, keyboard([(T.B_BACK, 'v:home', None)]))
         return
     context.user_data.pop('wait', None)
     number = '+' + ''.join(c for c in contact.phone_number if c.isdigit())
     await asyncio.to_thread(store.set_rescue, uid, vault.keep_spare(uid, session['key']), vault.phone_mark(uid, number))
     await save_backup(context.bot)
-    await message.chat.send_message(T.RESCUE_DONE, reply_markup=owner_or_no_keys(uid))
-    await edit(session['menu'], *await vault_screen(uid))
+    await remove(await message.chat.send_message('✅', reply_markup=owner_or_no_keys(uid)))     # يشيل زرار الرقم من تحت
+    for message_id in session.pop('ask', []):
+        try:
+            await context.bot.delete_message(uid, message_id)
+        except TelegramError:
+            pass
+    await edit(session['menu'], *await vault_screen(uid, T.RESCUE_DONE))
 
 
 async def start_reset(message, context):
     uid = message.from_user.id
     row = await db(store.rescue, uid)
     if not row or not vault.SECRET:
-        await message.reply_text(T.RESET_NONE)
-    elif row[2]:
-        await message.reply_text(T.RESET_PENDING.format(hours=max(1, round((row[2] - time.time()) / 3600))),
-                                 reply_markup=keyboard([(T.B_RESET_CANCEL, 'r:cancel', RED)]))
+        await step(message, T.RESET_NONE, home_key())
+    elif row[2] > time.time():
+        await step(message, T.RESET_PENDING.format(hours=max(1, round((row[2] - time.time()) / 3600))),
+                   home_key([(T.B_RESET_CANCEL, 'r:cancel', RED)]))
     else:
         context.user_data['wait'] = ('reset',)
-        await message.reply_text(T.RESET_PHONE, reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
+        await step(message, T.RESET_PHONE, home_key())
 
 
 async def reset_phone(message, context, text):
@@ -1034,39 +1154,46 @@ async def reset_phone(message, context, text):
     recent = [t for t in reset_tries.get(uid, []) if time.time() - t < 86400]
     if not row or len(recent) >= 5:
         context.user_data.pop('wait', None)
-        await message.reply_text(T.RESET_MANY if row else T.RESET_NONE)
+        await step(message, T.RESET_MANY if row else T.RESET_NONE, home_key())
         return
     reset_tries[uid] = recent + [time.time()]
-    await remove(message)
     found = phone.parse(text[:40])
     number = f'+{found.country_code}{phone.phonenumbers.national_significant_number(found)}' if found else \
         '+' + ''.join(c for c in vault.digits(text) if c.isdigit())
     if not vault.same(vault.phone_mark(uid, number), row[1]):
-        await message.chat.send_message(T.RESET_BAD)
+        await step(message, T.RESET_BAD, home_key())
+        return
+    if not T.RESET_HOURS:
+        await step(message, *new_code(uid, context))
         return
     context.user_data.pop('wait', None)
     await asyncio.to_thread(store.set_reset, uid, int(time.time() + T.RESET_HOURS * 3600))
     await save_backup(context.bot)
-    await message.chat.send_message(T.RESET_WAIT.format(hours=T.RESET_HOURS), reply_markup=keyboard(
-        [(T.B_RESET_CANCEL, 'r:cancel', RED)]))
+    await step(message, T.RESET_WAIT.format(hours=T.RESET_HOURS), home_key([(T.B_RESET_CANCEL, 'r:cancel', RED)]))
+
+
+def new_code(uid, context):
+    code = f'{secrets.randbelow(10 ** 6):06}'
+    reset_codes[uid] = (code, time.time() + 600, 0)
+    context.user_data['wait'] = ('code',)
+    return T.RESET_CODE.format(code=code), home_key([(T.B_RESET_CANCEL, 'r:cancel', RED)])
 
 
 async def reset_code(message, context, typed):
     uid = message.from_user.id
     code, until, tries = reset_codes.get(uid, ('', 0, 0))
     row = await db(store.rescue, uid)
-    await remove(message)
-    good = code and time.time() < until and tries < 5 and row and row[2] and vault.same(typed, code)
+    good = code and time.time() < until and tries < 5 and row and vault.same(typed, code)
     if code:
         reset_codes[uid] = (code, until, tries + 1)
     key = vault.use_spare(uid, row[0]) if good else None
     if not key:
-        await message.chat.send_message(T.RESET_CODE_BAD)
+        await step(message, T.RESET_CODE_BAD, home_key([(T.B_RESET_CANCEL, 'r:cancel', RED)]))
         return
     reset_codes.pop(uid, None)
     await asyncio.to_thread(store.set_reset, uid, 0)
     context.user_data['wait'] = ('pin', None, key)
-    await message.chat.send_message(T.VAULT_PIN_NEW)
+    await step(message, T.VAULT_PIN_NEW, home_key())
 
 
 async def on_reset(update: Update, context: Context):
@@ -1078,14 +1205,12 @@ async def on_reset(update: Update, context: Context):
         reset_codes.pop(uid, None)
         await asyncio.to_thread(store.set_reset, uid, 0)
         await save_backup(context.bot)
-        await edit(query.message, T.RESET_STOPPED)
+        context.user_data.pop('wait', None)
+        await edit(query.message, T.RESET_STOPPED, home_key())
     elif page == 'code' and row and 0 < row[2] <= time.time():
-        code = f'{secrets.randbelow(10 ** 6):06}'
-        reset_codes[uid] = (code, time.time() + 600, 0)
-        context.user_data['wait'] = ('code',)
-        await edit(query.message, T.RESET_CODE.format(code=code), keyboard([(T.B_RESET_CANCEL, 'r:cancel', RED)]))
+        await edit(query.message, *new_code(uid, context))
     else:
-        await edit(query.message, T.CANCELLED)
+        await edit(query.message, T.RESET_CODE_BAD, home_key())
 
 
 told = set()
@@ -1104,19 +1229,18 @@ async def tell_due(bot):
             log.warning("كود الخزنة: %s", error)
 
 
-async def vault_screen(uid):
+async def vault_screen(uid, note=''):
     count = len(await db(store.vault_files, uid, default=[]))
     rescue = await db(store.rescue, uid)
-    return T.VAULT.format(count=count), keyboard(
+    return (f'{note}\n\n' if note else '') + T.VAULT.format(count=count), keyboard(
         [(T.B_V_SHOW, 'v:show:0', GREEN)],
         [(T.B_V_RESCUE_ON, 'v:unrescue', None) if rescue else (T.B_V_RESCUE_OFF, 'v:rescue')] if vault.SECRET else [],
         [(T.B_V_PIN, 'v:pin'), (T.B_V_DROP, 'v:drop', None)], [(T.B_V_LOCK, 'v:lock', RED)])
 
 
-async def open_vault(bot, uid, key):
+async def open_vault(bot, uid, key, note=''):
     await lock_vault(bot, uid)
-    text, markup = await vault_screen(uid)
-    menu = await bot.send_message(uid, text, reply_markup=markup, protect_content=True)
+    menu = await panel(bot, uid, *await vault_screen(uid, note))
     open_vaults[uid] = {'key': key, 'menu': menu, 'shown': [], 'time': time.time()}
     if (await db(store.rescue, uid) or (0, 0, 0))[2]:      # افتكر الرقم، فمفيش داعي لطلب التعيين
         await db(store.set_reset, uid, 0)
@@ -1148,17 +1272,21 @@ async def move_old_files(bot, uid):
                 pass
 
 
-async def lock_vault(bot, uid):
-    """ينسى المفتاح ويمسح كل اللي اتعرض من الشات."""
-    session = open_vaults.pop(uid, None)
-    if not session:
-        return
-    ids = [session['menu'].message_id] + session['shown']
+async def clear_shown(bot, uid, session):
+    ids, session['shown'] = session['shown'] + session.pop('ask', []), []
     for start_at in range(0, len(ids), 100):
         try:
             await bot.delete_messages(uid, ids[start_at:start_at + 100])
         except TelegramError as error:
             log.warning("قفل الخزنة: %s", error)
+
+
+async def lock_vault(bot, uid):
+    """ينسى المفتاح، ويمسح اللي اتعرض، ومكان الخزنة ترجع القايمة العادية."""
+    session = open_vaults.pop(uid, None)
+    if session:
+        await clear_shown(bot, uid, session)
+        await edit(session['menu'], *await home_screen(uid))
 
 
 async def close_idle(bot):
@@ -1181,8 +1309,8 @@ async def store_file(message, bot):
     kind = next((k for k in ('photo', 'animation', 'video', 'audio', 'voice', 'video_note', 'document') if getattr(message, k)), None)
 
     async def say(text):
-        note = await bot.send_message(uid, text)
-        session['shown'].append(note.message_id)
+        """التنبيه يظهر في رسالة الخزنة نفسها، بس تحت الملف."""
+        session['menu'] = await panel(bot, uid, *await vault_screen(uid, text), fresh=True)
 
     if not kind or not OWNER:
         await say(T.VAULT_FAIL)
@@ -1239,7 +1367,10 @@ async def on_vault(update: Update, context: Context):
     if not session or time.time() - session['time'] > VAULT_SECONDS:
         await query.answer(T.VAULT_LOCKED, show_alert=True)
         await lock_vault(bot, uid)
-        await remove(query.message)
+        if has_file(query.message):
+            await remove(query.message)
+        else:
+            await edit(query.message, *await home_screen(uid))
         return
     session['time'] = time.time()
     if page == 'show':
@@ -1253,19 +1384,24 @@ async def on_vault(update: Update, context: Context):
         await query.answer()
         busy.add(uid)
         try:
+            await clear_shown(bot, uid, session)          # الصفحة الجديدة مكان القديمة
+            await edit(session['menu'], T.WORKING)
             for name, file_id, *_ in files[first:first + VAULT_PAGE]:
                 if open_vaults.get(uid) is not session:
                     return
                 async with slots:
                     await show_file(bot, uid, session, name, file_id)
             session['time'] = time.time()
-            if len(files) > first + VAULT_PAGE and open_vaults.get(uid) is session:
-                more = await bot.send_message(uid, f'{first + VAULT_PAGE} / {len(files)}', reply_markup=keyboard(
-                    [(T.B_V_MORE, f'v:show:{first + VAULT_PAGE}', BLUE), (T.B_V_LOCK, 'v:lock', RED)]))
-                session['shown'].append(more.message_id)
+            if open_vaults.get(uid) is session:
+                last = min(first + VAULT_PAGE, len(files))
+                turn = [(T.B_PREV, f'v:show:{first - VAULT_PAGE}', BLUE)] if first >= VAULT_PAGE else []
+                if last < len(files):
+                    turn.append((T.B_V_MORE, f'v:show:{last}', BLUE))
+                session['menu'] = await panel(bot, uid, T.VAULT_PAGE_TEXT.format(first=first + 1, last=last, count=len(files)),
+                                              keyboard(turn, [(T.B_BACK, 'v:home', None), (T.B_V_LOCK, 'v:lock', RED)]), fresh=True)
         except Exception as error:
             log.warning("عرض الخزنة: %s: %s", type(error).__name__, str(error)[:200])
-            session['shown'].append((await bot.send_message(uid, T.TOOL_FAILED)).message_id)
+            session['menu'] = await panel(bot, uid, *await vault_screen(uid, T.TOOL_FAILED), fresh=True)
         finally:
             busy.discard(uid)
         return
@@ -1274,23 +1410,22 @@ async def on_vault(update: Update, context: Context):
         context.user_data.pop('wait', None)
         await lock_vault(bot, uid)
     elif page == 'home':
+        context.user_data.pop('wait', None)
+        await clear_shown(bot, uid, session)
         await edit(session['menu'], *await vault_screen(uid))
     elif page == 'pin':
         context.user_data['wait'] = ('pin', None, session['key'])
-        note = await bot.send_message(uid, T.VAULT_PIN_NEW, reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
-        session['shown'].append(note.message_id)
+        await edit(session['menu'], T.VAULT_PIN_NEW, keyboard([(T.B_BACK, 'v:home', None)]))
     elif page == 'rescue' and vault.SECRET:
         context.user_data['wait'] = ('rescue',)
-        note = await bot.send_message(uid, T.RESCUE_SHARE, reply_markup=ReplyKeyboardMarkup(
+        await edit(session['menu'], T.RESCUE_SHARE, keyboard([(T.B_BACK, 'v:home', None)]))
+        note = await bot.send_message(uid, '👇', reply_markup=ReplyKeyboardMarkup(
             [[KeyboardButton(T.K_RESCUE_SHARE, request_contact=True, style=GREEN)]], resize_keyboard=True, one_time_keyboard=True))
-        session['shown'].append(note.message_id)
-    elif page == 'norescue':
-        await remove(query.message)
+        session.setdefault('ask', []).append(note.message_id)
     elif page == 'unrescue':
         await asyncio.to_thread(store.drop_rescue, uid)
         await save_backup(bot)
-        session['shown'].append((await bot.send_message(uid, T.RESCUE_REMOVED)).message_id)
-        await edit(session['menu'], *await vault_screen(uid))
+        await edit(session['menu'], *await vault_screen(uid, T.RESCUE_REMOVED))
     elif page == 'drop':
         await edit(session['menu'], T.VAULT_SURE, keyboard([(T.B_V_SURE, 'v:sure', RED)], [(T.B_BACK, 'v:home', None)]))
     elif page in ('del', 'sure'):
@@ -1309,10 +1444,10 @@ async def on_vault(update: Update, context: Context):
                 log.warning("مسح من الخزنة: %s", error)
         if page == 'sure':
             await lock_vault(bot, uid)
-            await bot.send_message(uid, T.VAULT_DROPPED)
         else:
             await remove(query.message)
-            await edit(session['menu'], *await vault_screen(uid))
+            if query.message.message_id in session['shown']:
+                session['shown'].remove(query.message.message_id)
 
 
 # ---------- التنقل ----------
@@ -1320,6 +1455,8 @@ async def on_go(update: Update, context: Context):
     query = update.callback_query
     uid, page, message = query.from_user.id, query.data[3:], query.message
     back = keyboard([(T.B_BACK, 'go:home')])
+    if has_file(message) and page not in ('mute', 'joined'):      # زرار تحت نتيجة: النتيجة تفضل، واللوحة تفتح تحتها
+        message = await panel(context.bot, uid, T.WORKING, fresh=True)
     if page == 'joined':
         if not await joined(context.bot, uid, fresh=True):
             await query.answer(T.JOIN_NOT_YET, show_alert=True)
@@ -1346,7 +1483,7 @@ async def on_go(update: Update, context: Context):
     if page in ('home', 'notify'):
         context.user_data.pop('pdf', None)
         context.user_data.pop('merge', None)
-        await edit(message, *await home_screen(uid, full=False))
+        await edit(message, *await home_screen(uid))
     elif page == 'guide':
         await edit(message, T.WELCOME, back)
     elif page in ('dl', 'video', 'sound', 'photo', 'files'):
@@ -1363,7 +1500,7 @@ async def on_go(update: Update, context: Context):
         if page == 'contact':
             await edit(message, T.CONTACT_ASK, back)
         else:
-            await context.bot.send_message(message.chat.id, T.CONTACT_ASK, reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
+            await panel(context.bot, uid, T.CONTACT_ASK, back, fresh=True)
     elif page == 'calc':
         context.user_data['wait'] = ('calc',)
         await edit(message, T.CALC, back)
@@ -1378,7 +1515,7 @@ async def on_go(update: Update, context: Context):
         await edit(message, T.PDF_START, back)
     elif page == 'cancel':
         context.user_data.clear()
-        await edit(message, T.CANCELLED)
+        await edit(message, *await home_screen(uid))
 
 
 async def on_old(update: Update, context: Context):
@@ -1510,8 +1647,15 @@ async def track(update: Update, context: Context):
         known.pop(user.id, None)
         await db(store.set_state, user.id, BLOCKED)
         return
-    if not (update.message or update.callback_query):
+    query = update.callback_query
+    if not (update.message or query):
         return
+    if query and chat.type == 'private' and query.message and query.message.text and not (query.data or '').startswith(
+            ('go:mute', 'go:contact_new', 'o:reply', 'v:del')):
+        old = panels.get(user.id)
+        panels[user.id] = query.message
+        if old and old.message_id != query.message.message_id:
+            await remove(old)
     if not user or user.is_bot or not chat or chat.type != 'private':
         return
     data = (today(), user.full_name[:80], user.username or '')
@@ -1589,13 +1733,15 @@ async def owner_key(message, context, uid):
         context.user_data.pop('wait', None)
         if text in old:
             await message.reply_text(T.OWNER_HELLO, reply_markup=owner_keys())
+        await remove(message)
         if key == T.K_SEND:
             screen = send_screen()
         elif key == T.K_USERS:
             screen = await users_screen(0)
         else:
-            screen = await (home_screen(uid, full=False) if key == 'home' else admin_screen(context.bot))
-        await message.reply_text(screen[0], reply_markup=screen[1])
+            screen = await (home_screen(uid) if key == 'home' else admin_screen(context.bot))
+        await lock_vault(context.bot, uid)
+        await panel(context.bot, uid, *screen, fresh=True)
         return True
     if text not in old:
         return False
@@ -1614,9 +1760,10 @@ async def admin(update: Update, context: Context):
         await update.message.reply_text(T.OWNER_MISSING.format(id=update.effective_user.id))
     elif update.effective_user.id == OWNER:
         context.user_data.pop('wait', None)
-        await update.message.reply_text(T.OWNER_HELLO, reply_markup=owner_keys())
-        text, markup = await admin_screen(context.bot)
-        await update.message.reply_text(text, reply_markup=markup)
+        if OWNER not in greeted:
+            greeted.add(OWNER)
+            await update.message.reply_text(T.OWNER_HELLO, reply_markup=owner_keys())
+        await panel(context.bot, OWNER, *await admin_screen(context.bot), fresh=True)
 
 
 async def receivers():
@@ -1629,18 +1776,18 @@ async def confirm_send(message, context, target):
     if target is None:
         people = await receivers()
         if not people:
-            await message.reply_text(T.SEND_NOBODY)
+            await panel(context.bot, OWNER, T.SEND_NOBODY, keyboard([(T.B_BACK, 'o:home')]), fresh=True)
             return
         name = T.TARGET_ALL.format(count=len(people))
     else:
         person = await db(store.person, target)
         if not person or person['state'] != ON:
-            await message.reply_text(T.ONE_OFF)
+            await panel(context.bot, OWNER, T.ONE_OFF, keyboard([(T.B_BACK, 'o:home')]), fresh=True)
             return
         name = label(person)
     context.user_data['send'] = (message.message_id, target)
-    await message.reply_text(T.SEND_CONFIRM.format(target=name), reply_markup=keyboard(
-        [(T.B_SEND_NOW, f'o:go:{message.message_id}'), (T.B_CANCEL, 'go:cancel')]))
+    await panel(context.bot, OWNER, T.SEND_CONFIRM.format(target=name), keyboard(
+        [(T.B_SEND_NOW, f'o:go:{message.message_id}'), (T.B_CANCEL, 'o:home', RED)]), fresh=True)
 
 
 async def on_admin(update: Update, context: Context):
@@ -1665,7 +1812,7 @@ async def on_admin(update: Update, context: Context):
     if page == 'go':
         message_id, target = context.user_data.pop('send', (None, None))   # قبل الإرسال، عشان الدوسة التانية ما تبعتش مرتين
         if str(message_id) != value:
-            await edit(message, T.CANCELLED)
+            await edit(message, *await admin_screen(context.bot))
             return
         await edit(message, T.SEND_RUNNING)
         task = asyncio.create_task(broadcast(context.bot, message_id, message, target))
@@ -1685,7 +1832,7 @@ async def on_admin(update: Update, context: Context):
     elif page == 'reply':
         person = await db(store.person, value) or {'id': int(value), 'name': '', 'username': ''}
         context.user_data['wait'] = ('reply', int(value))
-        await context.bot.send_message(OWNER, T.REPLY_ASK.format(name=label(person)), reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
+        await panel(context.bot, OWNER, T.REPLY_ASK.format(name=label(person)), home_key(), fresh=True)
     elif page == 'who':
         context.user_data['wait'] = ('who',)
         await edit(message, T.ONE_ASK, keyboard([(T.B_FROM_LIST, 'o:users:0')], [(T.B_BACK, 'o:send')]))
@@ -1728,7 +1875,7 @@ async def broadcast(bot, message_id, status, target=None):
         else:
             failed += 1
         await asyncio.sleep(0.06)
-    await edit(status, T.SEND_DONE.format(sent=sent, gone=gone, failed=failed))
+    await edit(status, T.SEND_DONE.format(sent=sent, gone=gone, failed=failed), keyboard([(T.B_BACK, 'o:home')]))
 
 
 # ---------- حفظ البيانات في شات المالك ----------
@@ -1864,7 +2011,7 @@ def build():
     files = filters.AUDIO | filters.VOICE | filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.VIDEO_NOTE | filters.Document.ALL
     app.add_handler(MessageHandler(new & private & files & ~filters.CaptionRegex(r'https?://'), on_media))
     app.add_handler(MessageHandler(new & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_text))
-    for pattern, handler in ((r'^d:[hmlac]:', on_download), (r'^(a:|v:tools$)', on_under_video), (r'^v:', on_vault), (r'^r:', on_reset), (r'^[ts]:', on_tool),
+    for pattern, handler in ((r'^d:[hmlac]:', on_download), (r'^(a:|v:(tools|back)$)', on_under_video), (r'^v:', on_vault), (r'^r:', on_reset), (r'^[ts]:', on_tool),
                              (r'^p:', on_photo_tool), (r'^f:', on_doc), (r'^go:', on_go), (r'^o:', on_admin), (r'', on_old)):
         app.add_handler(CallbackQueryHandler(handler, pattern=pattern))
     app.add_error_handler(on_error)
