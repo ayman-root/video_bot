@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: ayman-video-bot
+    runtime: python
+    plan: free
+    branch: fix-startup
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -u bot.py
+    healthCheckPath: /
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
