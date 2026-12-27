@@ -954,12 +954,99 @@ async def on_old(update: Update, context: Context):
 
 
 # ---------- لوحة المالك ----------
+# ---------- الخاص بتاع المالك (Chat Automation) ----------
+prompted = {}     # آخر مرة بعتنا لكل شخص رسالة "ادخل البوت الأول"
+connections = {}  # رقم التوصيلة: هل هي بتاعة المالك
+
+
+async def personal(update: Update, context: Context):
+    """اللي يراسل المالك في الخاص لازم يكون داس Start في البوت، وإلا رسالته توصل للمالك هنا وتتمسح من الخاص."""
+    if update.business_connection:
+        await connected(update.business_connection, context.bot)
+        raise ApplicationHandlerStop
+    if update.business_message:
+        try:
+            await check_personal(update.business_message, context.bot)
+        except Exception as error:
+            log.warning("الخاص: %s: %s", type(error).__name__, str(error)[:200])
+        raise ApplicationHandlerStop
+    if update.edited_business_message or update.deleted_business_messages:
+        raise ApplicationHandlerStop
+
+
+async def connected(link, bot):
+    connections[link.id] = bool(OWNER) and link.user.id == OWNER
+    if not connections[link.id]:
+        return
+    rights = link.rights
+    ready = bool(link.is_enabled and rights and rights.can_reply and rights.can_delete_all_messages)
+    await db(store.put, 'pm_link', link.id if link.is_enabled else '')
+    text = T.PM_LINKED if ready else T.PM_RIGHTS if link.is_enabled else T.PM_UNLINKED
+    await bot.send_message(OWNER, text)
+
+
+async def check_personal(message, bot):
+    link, user = message.business_connection_id, message.from_user
+    if link not in connections:
+        connections[link] = bool(OWNER) and (await bot.get_business_connection(link)).user.id == OWNER
+        if connections[link]:
+            await db(store.put, 'pm_link', link)
+    if not connections[link] or not user or user.is_bot or user.id == OWNER or message.sender_business_bot \
+            or message.chat.type != 'private':
+        return
+    # لو مش متأكدين من بيانات المستخدمين، ما نمسحش رسالة حد
+    if not (store.permanent or saved['ready']) or await db(store.get, 'pm', '1', default='') != '1':
+        return
+    person = await db(store.person, user.id, default=False)
+    if person is False or person and person['state'] != BLOCKED:
+        return
+    if not await relay(bot, message):      # نوع غريب ما اتنقلش، نسيبه في الخاص
+        return
+    await bot.delete_business_messages(link, [message.message_id])
+    if time.time() - prompted.get(user.id, 0) > 20:
+        if len(prompted) > 5000:
+            prompted.clear()
+        prompted[user.id] = time.time()
+        await bot.send_message(message.chat.id, T.PM_JOIN, business_connection_id=link, reply_markup=keyboard(
+            [(T.B_PM_JOIN, f'https://t.me/{bot.username}?start=pm', GREEN)]))
+
+
+async def relay(bot, message):
+    """ينقل الرسالة للمالك جوه البوت. يرجّع True لما توصل فعلًا."""
+    user = message.from_user
+    head = T.PM_NEW.format(name=html.escape(user.full_name), username=f'@{user.username}' if user.username else '', id=user.id)
+    markup = keyboard([(T.B_PM_OPEN, f'https://t.me/{user.username}', BLUE)]) if user.username else None
+    body = html.escape((message.text or message.caption or '')[:3500 if message.text else 700])
+    text = f'{head}\n\n{body}' if body else head
+    if message.text:
+        await bot.send_message(OWNER, text, reply_markup=markup)
+        return True
+    for kind in ('photo', 'animation', 'video', 'voice', 'audio', 'document'):
+        item = getattr(message, kind)
+        if item:
+            file = item[-1] if kind == 'photo' else item
+            await getattr(bot, f'send_{kind}')(OWNER, file.file_id, caption=text, reply_markup=markup)
+            return True
+    for kind in ('sticker', 'video_note'):
+        if getattr(message, kind):
+            await bot.send_message(OWNER, text, reply_markup=markup)
+            await getattr(bot, f'send_{kind}')(OWNER, getattr(message, kind).file_id)
+            return True
+    return False
+
+
 PAGE = 8
 known = {}      # آخر بيانات اتسجلت لكل مستخدم، عشان ما نكتبش في القاعدة مع كل ضغطة
 
 
 async def track(update: Update, context: Context):
-    user, chat = update.effective_user, update.effective_chat
+    user, chat, change = update.effective_user, update.effective_chat, update.my_chat_member
+    if change and chat.type == 'private' and change.new_chat_member.status == 'kicked':   # قفل البوت
+        known.pop(user.id, None)
+        await db(store.set_state, user.id, BLOCKED)
+        return
+    if not (update.message or update.callback_query):
+        return
     if not user or user.is_bot or not chat or chat.type != 'private':
         return
     data = (today(), user.full_name[:80], user.username or '')
@@ -988,10 +1075,12 @@ async def admin_screen(bot):
     warning = '' if store.permanent or saved['ready'] else T.ADMIN_NO_DB
     if force and not await can_check(bot):
         warning += T.ADMIN_NOT_IN_CHANNEL.format(channel=T.CHANNEL)
+    personal_on = await db(store.get, 'pm', '1', default='') == '1' and await db(store.get, 'pm_link', default='')
     return T.ADMIN.format(warning=warning, **numbers), keyboard(
         [(T.B_USERS.format(count=numbers['users']), 'o:users:0', BLUE)],
         [(T.B_SEND, 'o:send', GREEN), (T.B_REFRESH, 'o:home', BLUE)],
-        [(T.B_FORCE_ON, 'o:force', GREEN) if force else (T.B_FORCE_OFF, 'o:force', RED)])
+        [(T.B_FORCE_ON, 'o:force', GREEN) if force else (T.B_FORCE_OFF, 'o:force', RED)],
+        [(T.B_PM_ON, 'o:pm', GREEN) if personal_on else (T.B_PM_OFF, 'o:pm', RED)])
 
 
 async def users_screen(page):
@@ -1094,6 +1183,12 @@ async def on_admin(update: Update, context: Context):
         return
     page, _, value = query.data[2:].partition(':')
     message = query.message
+    if page == 'pm':
+        if not await db(store.get, 'pm_link', default=''):
+            await query.answer()
+            await edit(message, T.PM_HOW.format(bot=context.bot.username), keyboard([(T.B_BACK, 'o:home')]))
+            return
+        await db(store.put, 'pm', '' if await db(store.get, 'pm', '1', default='') == '1' else '1')
     if page == 'force':
         turn_on = not await force_on()
         if turn_on:
@@ -1246,6 +1341,10 @@ async def sweep():
 async def set_menu(app):
     share['url'] = (f"https://t.me/share/url?url={quote(f'https://t.me/{app.bot.username}')}&text={quote(T.SHARE_TEXT)}")
     await load_backup(app.bot)
+    try:
+        await app.bot.do_api_request('setMySettings', api_kwargs={'can_connect_to_business': True})
+    except TelegramError as error:
+        log.warning("تفعيل التوصيل بالخاص: %s", error)
     for work in (sweep(), keep_saving(app.bot)):
         tasks.add(asyncio.create_task(work))
     commands = [BotCommand('start', 'القائمة الرئيسية'), BotCommand('pdf', 'صور إلى PDF'),
@@ -1263,6 +1362,7 @@ def build():
     app = (Application.builder().token(TOKEN).concurrent_updates(16).post_init(set_menu).post_stop(before_stop)
            .defaults(Defaults(parse_mode=ParseMode.HTML, link_preview_options=LinkPreviewOptions(is_disabled=True)))
            .build())
+    app.add_handler(TypeHandler(Update, personal), group=-3)
     app.add_handler(TypeHandler(Update, track), group=-2)
     app.add_handler(TypeHandler(Update, gate), group=-1)
     new, private = filters.UpdateType.MESSAGE, filters.ChatType.PRIVATE
@@ -1288,7 +1388,7 @@ def main():
         raise SystemExit("ناقص TELEGRAM_BOT_TOKEN في إعدادات الاستضافة (Environment).")
     threading.Thread(target=run_web, daemon=True).start()
     print("البوت بيشتغل...")
-    build().run_polling(drop_pending_updates=True)
+    build().run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == '__main__':
