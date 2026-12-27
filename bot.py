@@ -3,6 +3,7 @@
 texts.py   كل الكلام والزراير والإعدادات (ده اللي بتعدله)
 media.py   التحميل وأدوات الفيديو والصور
 docs.py    أدوات Word وPDF
+phone.py   فحص الأرقام
 store.py   المستخدمين والإحصائيات
 """
 import asyncio
@@ -20,16 +21,17 @@ from urllib.parse import quote
 
 import segno
 from flask import Flask
-from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaDocument,
+from telegram import (BotCommand, BotCommandScopeChat, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaDocument,
                       InputMediaPhoto,
                       KeyboardButton, LinkPreviewOptions, ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyParameters, Update)
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
-from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes, Defaults,
+from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, ContextTypes, Defaults,
                           MessageHandler, TypeHandler, filters)
 
 import docs
 import media
+import phone
 import texts as T
 from store import BLOCKED, MUTED, ON, Store, today
 
@@ -152,6 +154,7 @@ async def home_screen(uid):
     state = await db(store.state, uid, default=ON)
     return T.WELCOME, keyboard(
         [(T.B_DOWNLOAD, 'go:dl')], *sections(),
+        [(T.B_PHONE, 'go:phone'), (T.B_QR, 'go:qr')],
         [(T.B_SHARE, share['url'], None), (T.B_CONTACT, 'go:contact', None)],
         [(T.B_NOTIFY_OFF, 'go:notify', RED) if state == MUTED else (T.B_NOTIFY_ON, 'go:notify', None)])
 
@@ -180,13 +183,52 @@ def under_video(uid=0, url=None):
 
 
 # ---------- الحماية: الاشتراك والحد اليومي ----------
-async def joined(bot, uid):
+members = {}      # آخر مرة اتأكدنا إن المستخدم مشترك
+asked = {}        # آخر مرة طلبنا منه يشترك، عشان الألبوم ما يطلّعش الرسالة 10 مرات
+
+
+async def force_on():
+    """شغال من الأول، والمالك يقفله من لوحة التحكم."""
+    return await db(store.get, 'force', '1', default='') == '1'
+
+
+def join_screen():
+    return T.JOIN, keyboard([(T.B_JOIN, f"https://t.me/{T.CHANNEL.lstrip('@')}", BLUE)], [(T.B_JOINED, 'go:joined')])
+
+
+async def gate(update: Update, context: Context):
+    """أي رسالة أو ضغطة في الخاص: لازم يكون مشترك في القناة، ولو خرج منها نطلبها تاني."""
+    user, chat, query = update.effective_user, update.effective_chat, update.callback_query
+    if not user or user.id == OWNER or not chat or chat.type != 'private' or not (update.message or query):
+        return
+    if query and query.data in ('go:joined', 'go:mute') or not await force_on() or await joined(context.bot, user.id):
+        return
+    if query:
+        await query.answer()
+    if time.time() - asked.get(user.id, 0) > 3:
+        if len(asked) > 5000:
+            asked.clear()
+        asked[user.id] = time.time()
+        text, markup = join_screen()
+        await context.bot.send_message(chat.id, text, reply_markup=markup)
+    raise ApplicationHandlerStop
+
+
+async def joined(bot, uid, fresh=False):
+    if not fresh and time.time() - members.get(uid, 0) < 60:
+        return True
     try:
         member = await bot.get_chat_member(T.CHANNEL, uid)
     except TelegramError as error:
         log.warning("الاشتراك الإجباري: %s", error)
         return True    # المشكلة من عندنا، ما نوقفش المستخدم
-    return member.status in ('member', 'administrator', 'creator') or getattr(member, 'is_member', False)
+    if member.status in ('member', 'administrator', 'creator') or getattr(member, 'is_member', False):
+        if len(members) > 20000:
+            members.clear()
+        members[uid] = time.time()
+        return True
+    members.pop(uid, None)
+    return False
 
 
 async def blocked_by(bot, uid):
@@ -194,8 +236,8 @@ async def blocked_by(bot, uid):
     await db(store.seen, uid)
     if uid == OWNER:
         return None
-    if await db(store.get, 'force', default='') == '1' and not await joined(bot, uid):
-        return T.JOIN, keyboard([(T.B_JOIN, f"https://t.me/{T.CHANNEL.lstrip('@')}")], [(T.B_JOINED, 'go:joined')])
+    if await force_on() and not await joined(bot, uid):
+        return join_screen()
     if await db(store.used_today, uid, default=0) >= T.DAILY_LIMIT:
         return T.LIMIT.format(limit=T.DAILY_LIMIT), None
     return None
@@ -226,6 +268,27 @@ async def qr_command(update: Update, context: Context):
     else:
         context.user_data['wait'] = ('qr',)
         await update.message.reply_text(T.QR_ASK, reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
+
+
+async def phone_command(update: Update, context: Context):
+    text = update.message.text.partition(' ')[2].strip()
+    if text:
+        await send_phone(update.message, text)
+    else:
+        context.user_data['wait'] = ('phone',)
+        await update.message.reply_text(T.PHONE_ASK, reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
+
+
+async def send_phone(message, text):
+    """بيانات الرقم نفسه بس، والرقم مش بيتحفظ."""
+    found = phone.check(text[:40])
+    again = InlineKeyboardButton(T.B_AGAIN, callback_data='go:phone')
+    if not found:
+        await message.reply_text(T.PHONE_BAD, reply_markup=InlineKeyboardMarkup([[again]]))
+        return
+    rows = [[button(T.B_WHATSAPP, f"https://wa.me/{found['full'][1:]}", GREEN)]] if found['mobile'] else []
+    rows.append([InlineKeyboardButton(T.B_COPY, copy_text=CopyTextButton(found['full']), style=BLUE), again])
+    await message.reply_text(T.PHONE_CARD.format(**found), reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def send_qr(message, text):
@@ -266,6 +329,11 @@ async def on_text(update: Update, context: Context):
         else:
             context.user_data['wait'] = ('send', person['id'])
             await message.reply_text(T.SEND_ASK.format(target=label(person)), reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
+        return
+    if private and not re.search(r'https?://', text) and (
+            wait and wait[0] == 'phone' or not wait and re.fullmatch(r'\+?[\d\s()\-]{8,22}', text.strip())):
+        context.user_data.pop('wait', None)
+        await send_phone(message, text)
         return
     if wait and wait[0] == 'qr':
         context.user_data.pop('wait')
@@ -828,11 +896,11 @@ async def on_go(update: Update, context: Context):
     uid, page, message = query.from_user.id, query.data[3:], query.message
     back = keyboard([(T.B_BACK, 'go:home')])
     if page == 'joined':
-        if not await joined(context.bot, uid):
+        if not await joined(context.bot, uid, fresh=True):
             await query.answer(T.JOIN_NOT_YET, show_alert=True)
             return
         await query.answer()
-        await edit(message, T.JOIN_THANKS)
+        await edit(message, T.JOIN_THANKS, (await home_screen(uid))[1])
         return
     if page == 'mute':     # زرار تحت رسالة الإشعارات
         await db(store.set_state, uid, MUTED)
@@ -867,6 +935,9 @@ async def on_go(update: Update, context: Context):
             await edit(message, T.CONTACT_ASK, back)
         else:
             await context.bot.send_message(message.chat.id, T.CONTACT_ASK, reply_markup=keyboard([(T.B_CANCEL, 'go:cancel')]))
+    elif page == 'phone':
+        context.user_data['wait'] = ('phone',)
+        await edit(message, T.PHONE_ASK, back)
     elif page == 'qr':
         context.user_data['wait'] = ('qr',)
         await edit(message, T.QR_ASK, back)
@@ -902,10 +973,22 @@ def label(person):
     return html.escape(person['name'] or (f"@{person['username']}" if person['username'] else str(person['id'])))
 
 
-async def admin_screen():
+async def can_check(bot):
+    """البوت لازم يكون مشرف في القناة عشان يعرف مين مشترك."""
+    try:
+        await bot.get_chat_member(T.CHANNEL, OWNER)
+        return True
+    except TelegramError:
+        return False
+
+
+async def admin_screen(bot):
     numbers = await db(store.stats, default=dict.fromkeys(('users', 'new', 'active', 'today', 'total'), 0))
-    force = await db(store.get, 'force', default='') == '1'
-    return T.ADMIN.format(warning='' if store.permanent or saved['ready'] else T.ADMIN_NO_DB, **numbers), keyboard(
+    force = await force_on()
+    warning = '' if store.permanent or saved['ready'] else T.ADMIN_NO_DB
+    if force and not await can_check(bot):
+        warning += T.ADMIN_NOT_IN_CHANNEL.format(channel=T.CHANNEL)
+    return T.ADMIN.format(warning=warning, **numbers), keyboard(
         [(T.B_USERS.format(count=numbers['users']), 'o:users:0', BLUE)],
         [(T.B_SEND, 'o:send', GREEN), (T.B_REFRESH, 'o:home', BLUE)],
         [(T.B_FORCE_ON, 'o:force', GREEN) if force else (T.B_FORCE_OFF, 'o:force', RED)])
@@ -955,7 +1038,7 @@ async def owner_key(message, context, uid):
         elif key == T.K_USERS:
             screen = await users_screen(0)
         else:
-            screen = await (home_screen(uid) if key == 'home' else admin_screen())
+            screen = await (home_screen(uid) if key == 'home' else admin_screen(context.bot))
         await message.reply_text(screen[0], reply_markup=screen[1])
         return True
     if text not in old:
@@ -976,7 +1059,7 @@ async def admin(update: Update, context: Context):
     elif update.effective_user.id == OWNER:
         context.user_data.pop('wait', None)
         await update.message.reply_text(T.OWNER_HELLO, reply_markup=owner_keys())
-        text, markup = await admin_screen()
+        text, markup = await admin_screen(context.bot)
         await update.message.reply_text(text, reply_markup=markup)
 
 
@@ -1012,12 +1095,9 @@ async def on_admin(update: Update, context: Context):
     page, _, value = query.data[2:].partition(':')
     message = query.message
     if page == 'force':
-        turn_on = await db(store.get, 'force', default='') != '1'
+        turn_on = not await force_on()
         if turn_on:
-            try:
-                await context.bot.get_chat_member(T.CHANNEL, context.bot.id)
-                await context.bot.get_chat_member(T.CHANNEL, OWNER)
-            except TelegramError:
+            if not await can_check(context.bot):
                 await query.answer(T.FORCE_FAIL, show_alert=True)
                 return
         await db(store.put, 'force', '1' if turn_on else '')
@@ -1061,7 +1141,7 @@ async def on_admin(update: Update, context: Context):
     elif page == 'user':
         await edit(message, *await user_screen(int(value)))
     else:
-        await edit(message, *await admin_screen())
+        await edit(message, *await admin_screen(context.bot))
 
 
 async def broadcast(bot, message_id, status, target=None):
@@ -1169,7 +1249,7 @@ async def set_menu(app):
     for work in (sweep(), keep_saving(app.bot)):
         tasks.add(asyncio.create_task(work))
     commands = [BotCommand('start', 'القائمة الرئيسية'), BotCommand('pdf', 'صور إلى PDF'),
-                BotCommand('qr', 'عمل QR'), BotCommand('help', 'إزاي تستخدم البوت')]
+                BotCommand('phone', 'فحص رقم'), BotCommand('qr', 'عمل QR'), BotCommand('help', 'إزاي تستخدم البوت')]
     try:
         await app.bot.set_my_commands(commands)
         if OWNER:
@@ -1183,10 +1263,11 @@ def build():
     app = (Application.builder().token(TOKEN).concurrent_updates(16).post_init(set_menu).post_stop(before_stop)
            .defaults(Defaults(parse_mode=ParseMode.HTML, link_preview_options=LinkPreviewOptions(is_disabled=True)))
            .build())
-    app.add_handler(TypeHandler(Update, track), group=-1)
+    app.add_handler(TypeHandler(Update, track), group=-2)
+    app.add_handler(TypeHandler(Update, gate), group=-1)
     new, private = filters.UpdateType.MESSAGE, filters.ChatType.PRIVATE
     for name, handler in (('start', start), ('help', show_help), ('id', show_id), ('qr', qr_command),
-                          ('pdf', pdf_command), ('admin', admin)):
+                          ('pdf', pdf_command), ('phone', phone_command), ('admin', admin)):
         app.add_handler(CommandHandler(name, handler, filters=new & private))
     files = filters.AUDIO | filters.VOICE | filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.VIDEO_NOTE | filters.Document.ALL
     app.add_handler(MessageHandler(new & private & files & ~filters.CaptionRegex(r'https?://'), on_media))
