@@ -2105,7 +2105,8 @@ async def crowd_screen():
     """الأرقام بس، والأسامي بزرار لوحدها."""
     numbers = await db(store.crowd, default=dict.fromkeys(('users', 'new', 'new_week', 'active', 'active_week', 'gone'), 0))
     return T.CROWD.format(**numbers), keyboard(
-        [(T.B_SHOW_USERS, 'o:users:0', GREEN)], [(T.B_FIND, 'o:find', BLUE)], [(T.B_BACK, 'o:home')])
+        [(T.B_SHOW_USERS, 'o:users:0', GREEN)], [(T.B_GONE.format(count=numbers['gone']), 'o:users:0:gone', RED)],
+        [(T.B_FIND, 'o:find', BLUE)], [(T.B_BACK, 'o:home')])
 
 
 def last_seen(day):
@@ -2119,9 +2120,9 @@ def last_seen(day):
 def people_cards(rows, start, back):
     """كارت لكل مستخدم، وزراير بأرقامهم."""
     lines, keys = [], []
-    for number, (uid, name, username, day, total, state) in enumerate(rows, start + 1):
-        lines.append(T.USERS_LINE.format(
-            number=number, mark='🟢' if state == ON and day == today() else T.USERS_MARKS[state],
+    for number, (uid, name, username, day, total, state, gone) in enumerate(rows, start + 1):
+        lines.append((T.USERS_LINE_GONE if state == BLOCKED else T.USERS_LINE).format(
+            when=f'{last_seen(gone[:10])}  {gone[11:]}' if gone else T.GONE_UNKNOWN, number=number, mark='🟢' if state == ON and day == today() else T.USERS_MARKS[state],
             name=html.escape((name or T.NO_NAME)[:40]), username=f'@{html.escape(username)}' if username else T.NO_USERNAME,
             total=total, last=last_seen(day)))
         keys.append((str(number), f'o:user:{uid}:{back}', BLUE))
@@ -2163,7 +2164,8 @@ async def user_screen(uid, back='0:all'):
         **person, 'name': html.escape(person['name'] or T.NO_NAME), 'state': T.USER_STATES[person['state']],
         'username': f"@{html.escape(person['username'])}" if person['username'] else T.NO_USERNAME})
     can = person['state'] == ON and person['id'] != OWNER
-    return text, keyboard([(T.B_MESSAGE_USER, f'o:one:{uid}')] if can else [], [(T.B_BACK, back)])
+    chat = [(T.B_PM_OPEN, f"https://t.me/{person['username']}", BLUE)] if person['username'] and person['id'] != OWNER else []
+    return text, keyboard([(T.B_MESSAGE_USER, f'o:one:{uid}')] if can else [], chat, [(T.B_BACK, back)])
 
 
 def owner_keys():

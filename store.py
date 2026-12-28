@@ -25,7 +25,7 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
 )
 ON, MUTED, BLOCKED = 0, 1, 2
-CARD = "id, name, username, last_day, total, state"
+CARD = "id, name, username, last_day, total, state, gone_at"
 
 
 def today():
@@ -47,7 +47,8 @@ class Store:
             self.con = sqlite3.connect(self.file, check_same_thread=False, isolation_level=None)
         for line in SCHEMA:
             self.con.execute(line)
-        for column in ("vault_files ADD COLUMN place BIGINT NOT NULL DEFAULT 0",      # أعمدة ماكانتش في النسخ القديمة
+        for column in ("users ADD COLUMN gone_at TEXT NOT NULL DEFAULT ''",
+                       "vault_files ADD COLUMN place BIGINT NOT NULL DEFAULT 0",      # أعمدة ماكانتش في النسخ القديمة
                        "invites ADD COLUMN pay TEXT NOT NULL DEFAULT ''"):
             try:
                 self.con.execute("ALTER TABLE " + column)
@@ -125,6 +126,9 @@ class Store:
         return rows[0][0] if rows else ON
 
     def set_state(self, uid, state):
+        if state == BLOCKED:         # وقت أول ما عرفنا إنه قفل
+            self.run("UPDATE users SET gone_at = ? WHERE id = ? AND state <> 2",
+                     datetime.now(ZoneInfo('Africa/Cairo')).strftime('%Y-%m-%d %H:%M'), uid)
         self.run("UPDATE users SET state = ? WHERE id = ?", state, uid)
 
     def audience(self):
@@ -133,7 +137,7 @@ class Store:
     def people(self, kind, start, count):
         """(العدد الكلي, صفحة منهم). kind: all / new / active / top / gone."""
         where, order = {'new': ("joined = ?", "total DESC"), 'active': ("last_day = ?", "used DESC"),
-                        'top': ("total > 0", "total DESC"), 'gone': ("state = 2", "last_day DESC"),
+                        'top': ("total > 0", "total DESC"), 'gone': ("state = 2", "gone_at DESC, last_day DESC"),
                         }.get(kind, ("1 = 1", "last_day DESC, joined DESC"))
         args = (today(),) if '?' in where else ()
         size = self.run(f"SELECT COUNT(*) FROM users WHERE {where}", *args)[0][0]

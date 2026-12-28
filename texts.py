@@ -411,6 +411,9 @@ B_SHOW_USERS, B_FIND = "📋 اعرض المستخدمين", "🔍 ابحث عن
 USERS_KINDS = {"all": "👥 الكل", "active": "🔥 نشطين النهارده", "new": "🆕 جداد النهارده", "top": "🏆 الأكتر استخدامًا", "gone": "⛔ قفلوا البوت"}
 USERS = "<b>{title}</b>  ·  {count}\n\n{lines}\n\n<i>دوس على رقم المستخدم تحت تفتح بياناته.</i>"
 USERS_LINE = "<b>{number}.</b> {mark} <b>{name}</b>\n<blockquote>{username}\n{total} عملية  ·  آخر ظهور {last}</blockquote>"
+B_GONE = "⛔ اللي قفلوا البوت ({count})"
+USERS_LINE_GONE = "<b>{number}.</b> ⛔ <b>{name}</b>\n<blockquote>{username}\nقفل البوت: {when}\n{total} عملية قبل ما يقفل</blockquote>"
+GONE_UNKNOWN = "الوقت مش متسجل"
 USERS_MARKS = ("⚪", "🔕", "⛔")          # عادي، وقف الإشعارات، قفل البوت. و🟢 = نشط النهارده
 DAY_TODAY, DAY_YESTERDAY, DAY_AGO = "النهارده", "امبارح", "من {days} يوم"
 USERS_NONE = "<b>{title}</b>\n\nمفيش حد هنا دلوقتي."
