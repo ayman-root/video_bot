@@ -377,7 +377,6 @@ async def blocked_by(bot, uid):
 
 
 # ---------- الأوامر ----------
-guides = {}
 greeted = set()      # اللوحة القديمة بتتشال من عند المالك مرة واحدة مع كل تشغيل
 
 
@@ -405,11 +404,6 @@ async def start(update: Update, context: Context):
     if from_chat and OWNER and uid != OWNER:
         await back_to_chat(bot, uid)
         return
-    if uid in guides:                    # نسخة واحدة من الدليل في الشات
-        await remove(guides.pop(uid))
-    if len(guides) > 20000:
-        guides.clear()
-    guides[uid] = await bot.send_message(uid, T.WELCOME)      # طرق الاستخدام ثابتة فوق، والخانات تحتها
     await panel(bot, uid, *await home_screen(uid), fresh=True)
 
 
@@ -2233,7 +2227,7 @@ async def owner_key(message, context, uid):
     if text not in old:
         return False
     # مش المالك: نشيل الزراير القديمة من عنده
-    note = T.OWNER_MISSING.format(id=uid) if not OWNER and key != 'home' else T.WELCOME
+    note = T.OWNER_MISSING.format(id=uid) if not OWNER and key != 'home' else T.HOME
     await message.reply_text(note, reply_markup=ReplyKeyboardRemove())
     return True
 
@@ -2657,6 +2651,11 @@ async def set_menu(app):
         log.warning("تفعيل التوصيل بالخاص: %s", error)
     for work in (sweep(), keep_saving(app.bot), close_idle(app.bot), stay_awake(), *([watch_mail(app.bot)] if box.READY else [])):
         tasks.add(asyncio.create_task(work))
+    try:          # اللي بيظهر في الشات قبل Start. الصورة نفسها بتتحط من BotFather
+        if (await app.bot.get_my_description()).description != T.BEFORE_START:
+            await app.bot.set_my_description(T.BEFORE_START)
+    except TelegramError as error:
+        log.warning("وصف البوت: %s", error)
     commands = [BotCommand('start', 'القائمة الرئيسية'), BotCommand('pdf', 'صور إلى PDF'),
                 BotCommand('phone', 'فحص رقم'), BotCommand('qr', 'عمل QR'), BotCommand('help', 'إزاي تستخدم البوت'),
                 BotCommand('wake', 'صحّي البوت')]
