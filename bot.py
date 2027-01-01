@@ -22,6 +22,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from collections import OrderedDict
 from datetime import date
 from urllib.parse import quote
@@ -2177,7 +2178,7 @@ async def track(update: Update, context: Context):
     if not (update.message or query):
         return
     if query and chat.type == 'private' and query.message and query.message.text and not (query.data or '').startswith(
-            ('go:mute', 'go:contact_new', 'o:reply', 'v:del', 'i:paid', 'i:no', 'o:hide')):
+            ('go:mute', 'go:contact_new', 'o:reply', 'v:del', 'i:paid', 'i:no', 'o:hide', 'e:open')):
         old = panels.get(user.id)
         panels[user.id] = query.message
         if old and old.message_id != query.message.message_id:
@@ -3048,10 +3049,11 @@ async def box_screen(uid, name, page=0):
     return text, InlineKeyboardMarkup([[copy_key(T.B_EMAIL_COPY, address_of(name))], *markup.inline_keyboard])
 
 
-def letter_screen(name, sender, subject, body, code, link):
+def letter_screen(name, sender, subject, body, code, link, fresh=False):
+    """fresh: رسالة واصلة دلوقتي، بتفضل ثابتة في الشات وزرارها بيفتح لوحة جديدة."""
     text = T.LETTER.format(subject=html.escape(subject or T.LETTER_NO_SUBJECT), sender=html.escape(sender), address=address_of(name),
                            code=T.LETTER_CODE.format(code=code) if code else '', body=html.escape(body or T.LETTER_EMPTY))
-    rows = keyboard([(T.B_LINK_OPEN, link, BLUE)] if link else [], [(T.B_LETTER_BOX, f'e:box:{name}:0', None)]).inline_keyboard
+    rows = keyboard([(T.B_LINK_OPEN, link, BLUE)] if link else [], [(T.B_LETTER_BOX, f"e:{'open' if fresh else 'box'}:{name}:0", None)]).inline_keyboard
     return text, InlineKeyboardMarkup([*([[copy_key(T.B_CODE_COPY.format(code=code), code)]] if code else []), *rows])
 
 
@@ -3088,6 +3090,10 @@ async def on_email(update: Update, context: Context):
     await query.answer()
     context.user_data.pop('wait', None)
     page, _, value = query.data[2:].partition(':')
+    if page == 'open':          # من تحت رسالة في الشات: الرسالة تفضل مكانها
+        name, _, number = value.partition(':')
+        await panel(context.bot, uid, *await box_screen(uid, name, int(number or 0)), fresh=True)
+        return
     if not box.READY:
         await edit(message, T.EMAIL_OFF, home_key())
     elif page in ('new', 'type') and await email_full(uid):
@@ -3126,15 +3132,22 @@ async def deliver(bot, mark, raw):
         if uid is None or not await asyncio.to_thread(store.add_letter, key, name, *letter.values()):
             continue
         try:
-            text, markup = letter_screen(name, *letter.values())
+            text, markup = letter_screen(name, *letter.values(), fresh=True)
             await bot.send_message(uid, text, reply_markup=markup)
         except TelegramError as error:
             log.warning("توصيل إيميل: %s", type(error).__name__)      # محفوظة في إيميلاته على أي حال
 
 
+mail_thread = ThreadPoolExecutor(1)      # مكان لوحده، عشان الانتظار ما يعطّلش باقي البوت
+
+
+def on_mail_thread(work, *args):
+    return asyncio.get_running_loop().run_in_executor(mail_thread, work, *args)
+
+
 async def check_mail(bot, mailbox):
     marks = json.loads(await asyncio.to_thread(store.get, 'mail_marks') or '{}')
-    for folder, mark, raw in await asyncio.to_thread(mailbox.new, marks):
+    for folder, mark, raw in await on_mail_thread(mailbox.new, marks):
         if raw:
             await deliver(bot, f'{folder}:{mark}', raw)
         marks[folder] = mark
@@ -3146,7 +3159,7 @@ async def watch_mail(bot):
     while True:
         if version != mail_state['version']:          # صندوق جديد اتوصل
             if mailbox:
-                await asyncio.to_thread(mailbox.close)
+                await on_mail_thread(mailbox.close)
             mailbox, version = box.Mailbox(), mail_state['version']
         if not box.READY:
             await asyncio.sleep(5)
@@ -3154,7 +3167,7 @@ async def watch_mail(bot):
         try:
             await check_mail(bot, mailbox)
             mail_state['error'] = ''
-            await asyncio.sleep(8)
+            await on_mail_thread(mailbox.wait, 15)
         except Exception as error:
             mail_state['error'] = f'{type(error).__name__}: {error}'[:150]
             log.warning("صندوق الإيميلات: %s", mail_state['error'])

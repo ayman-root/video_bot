@@ -12,6 +12,8 @@ import html
 import imaplib
 import os
 import re
+import select
+import time
 from html.parser import HTMLParser
 
 USER = os.environ.get('MAIL_USER', '').strip().lower()
@@ -151,11 +153,13 @@ class Mailbox:
     def connect(self):
         con = imaplib.IMAP4_SSL(HOST, timeout=30)
         con.login(*self.login)
-        self.con, self.folders = con, ['INBOX']
+        self.live = b'IDLE' in b' '.join(part for part in con.capability()[1] if part).upper()
+        self.con, self.folders = con, []
         for line in con.list()[1]:
             found = re.match(rb'\(([^)]*)\) (?:"[^"]*"|NIL) "?([^"]+)"?$', line) if isinstance(line, bytes) else None
             if found and (rb'\Junk' in found[1] or re.search(rb'(?i)(^|[./])(junk|spam)$', found[2])):
                 self.folders.append(found[2].decode())      # الأكواد ساعات بتروح للمزعج
+        self.folders.append('INBOX')          # الأخير، عشان نفضل مستنيين عليه
 
     def close(self):
         con, self.con = self.con, None
@@ -164,6 +168,37 @@ class Mailbox:
                 con.logout()
         except Exception:
             pass
+
+    def wait(self, seconds):
+        """يستنى لحد ما رسالة توصل، والسيرفر هو اللي بيبلّغنا (IDLE)."""
+        if not self.live or self.con is None:
+            time.sleep(3)
+            return
+        try:
+            self.con.send(b'WAIT1 IDLE\r\n')
+            while True:
+                line = self.con.readline()
+                if line.startswith(b'+'):
+                    break
+                if not line or line.startswith(b'WAIT1'):
+                    raise OSError('IDLE refused')
+            end = time.monotonic() + seconds
+            pending = getattr(self.con.sock, 'pending', lambda: 0)
+            while time.monotonic() < end:
+                if not pending() and not select.select([self.con.sock], [], [], max(0, end - time.monotonic()))[0]:
+                    break
+                line = self.con.readline()
+                if not line:
+                    raise OSError('closed')
+                if b'EXISTS' in line or b'RECENT' in line:
+                    break
+            self.con.send(b'DONE\r\n')
+            while not (line := self.con.readline()).startswith(b'WAIT1'):
+                if not line:
+                    raise OSError('closed')
+        except Exception:
+            self.close()
+            raise
 
     def new(self, marks, limit=20):
         """marks: آخر رسالة اتقرت في كل فولدر. بيرجّع [(فولدر, العلامة, محتوى الرسالة)]."""
