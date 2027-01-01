@@ -2025,15 +2025,28 @@ async def personal(update: Update, context: Context):
     """اللي يراسل المالك في الخاص من غير ما يكون في البوت، بيجيله رد يدخل البوت.
     رسالته بتتنقل للمالك هنا الأول، وبعدها بتتمسح من الشات. الرسايل القديمة ما بنلمسهاش."""
     if update.business_connection:
-        await connected(update.business_connection, context.bot)
+        if OWNER and update.business_connection.user.id == OWNER:
+            await connected(update.business_connection, context.bot)
+        else:
+            await user_connected(update.business_connection, context.bot)
         raise ApplicationHandlerStop
     if update.business_message:
         try:
-            await check_personal(update.business_message, context.bot)
+            owner, *rights = await link_of(context.bot, update.business_message.business_connection_id)
+            if owner == OWNER:
+                await check_personal(update.business_message, context.bot)
+            else:
+                await guard_private(update.business_message, context.bot, owner, *rights)
         except Exception as error:
             log.warning("الخاص: %s: %s", type(error).__name__, str(error)[:200])
         raise ApplicationHandlerStop
     query = update.callback_query
+    if query and query.data == 'q:pm':
+        try:
+            await check_private(query, context.bot)
+        except TelegramError as error:
+            log.warning("حماية الخاص: %s", error)
+        raise ApplicationHandlerStop
     if query and query.data == 'pm:check':
         await check_visitor(query, context.bot)
         raise ApplicationHandlerStop
@@ -2149,6 +2162,9 @@ async def track(update: Update, context: Context):
     user, chat, change = update.effective_user, update.effective_chat, update.my_chat_member
     if change and chat.type == 'channel':
         await channel_change(context.bot, change)
+        return
+    if change and chat.type in ('group', 'supergroup'):
+        await group_change(context.bot, change)
         return
     if change and chat.type == 'private' and change.new_chat_member.status == 'kicked':   # قفل البوت
         known.pop(user.id, None)
@@ -2534,6 +2550,7 @@ async def on_admin(update: Update, context: Context):
         row = await db(store.channel, int(value))
         if row:
             await db(store.drop_channel, row[0])
+            await leave(context.bot, row[0])
             await tell(context.bot, row[1], T.CHANNEL_REMOVED.format(title=html.escape(row[2])))
         await edit(message, *await all_channels_screen())
     elif page == 'count':
@@ -2666,9 +2683,18 @@ async def channels_screen(uid):
         return T.CHANNELS_NONE, keyboard(add, [(T.B_CHANNEL_CHECK, 'go:channels', BLUE)], [(T.B_BACK, 'go:home')])
     link = f"https://t.me/{share['bot']}?start=ch_{uid}"
     names = '\n'.join(f'• <a href="{html.escape(address)}">{html.escape(title)}</a>' for _, title, address in rows)
-    markup = keyboard(add, *[[(T.B_CHANNEL_DROP.format(title=title[:30]), f'c:drop:{chat}', RED)] for chat, title, _ in rows],
-                      [(T.B_BACK, 'go:home')])
-    return T.CHANNELS.format(names=names, link=link, count=await db(store.visitors, uid, default=0)), InlineKeyboardMarkup(
+    guard, groups = await db(store.guard, uid), await db(store.groups, uid, default=[])
+    if uid == OWNER:          # الخاص بتاع المالك ليه زراره في لوحة التحكم
+        private = []
+    else:
+        private = [(T.B_GUARD_HOW, 'c:how', GREEN) if not guard else (T.B_GUARD_ON, 'c:turn', GREEN) if guard[1] else (T.B_GUARD_OFF, 'c:turn', RED)]
+    markup = keyboard(private, [(T.B_GROUP_ADD, f"https://t.me/{share['bot']}?startgroup&admin=delete_messages", GREEN)], add,
+                      *[[(T.B_CHANNEL_DROP.format(title=title[:30]), f'c:drop:{chat}', RED)] for chat, title, _ in rows],
+                      *[[(T.B_GROUP_DROP.format(title=title[:30]), f'c:gdrop:{chat}', RED)] for chat, title in groups[:10]],
+                      [(T.B_CHANNEL_CHECK, 'go:channels', BLUE)], [(T.B_BACK, 'go:home')])
+    return T.CHANNELS.format(names=names, link=link, count=await db(store.visitors, uid, default=0),
+                             private=T.GUARD_NONE if not guard else T.GUARD_ON if guard[1] else T.GUARD_OFF,
+                             groups=html.escape('، '.join(title for _, title in groups[:10])) or T.GROUPS_NONE), InlineKeyboardMarkup(
         [[copy_key(T.B_CHANNEL_COPY, link)], *markup.inline_keyboard])
 
 
@@ -2704,17 +2730,217 @@ async def channel_change(bot, change):
         await save_backup(bot)
 
 
+async def leave(bot, chat):
+    """لازم يخرج، عشان لو اتضاف تاني تليجرام يبلّغنا."""
+    try:
+        await bot.leave_chat(chat)
+    except TelegramError as error:
+        log.warning("الخروج: %s", error)
+
+
+async def unsubscribed(bot, owner, uid, fresh=False):
+    """قنوات صاحب الحماية اللي الشخص ده مش مشترك فيها."""
+    return [(T.B_JOIN_NAMED.format(title=title[:40]), link) for chat, title, link in await db(store.channels, owner, default=[])
+            if not await joined(bot, uid, chat, fresh)]
+
+
+def guard_keys(missing, check):
+    return keyboard(*[[(title, link, BLUE)] for title, link in missing], [(T.B_JOINED, check, GREEN)])
+
+
+def asked_lately(key, seconds=30):
+    if time.time() - guard_asked.get(key, 0) < seconds:
+        return True
+    if len(guard_asked) > 20000:
+        guard_asked.clear()
+    guard_asked[key] = time.time()
+    return False
+
+
+# ---------- حماية الجروبات ----------
+guard_asked = {}       # آخر مرة طلبنا من الشخص يشترك
+group_admins = {}      # (الجروب, الشخص): وقت آخر تأكيد إنه مشرف
+
+
+async def group_change(bot, change):
+    chat, uid, now = change.chat, change.from_user.id, change.new_chat_member
+    title, row = html.escape(chat.title or ''), await db(store.group, chat.id)
+    if now.status != 'administrator':
+        if row:
+            await db(store.drop_group, chat.id)
+            if not chat.type == 'group' or now.status != 'left':      # الجروب اللي بيترقى بيتنقل، مش بيتقفل
+                await tell(bot, row[0], T.GROUP_LOST.format(title=title))
+        elif now.status == 'member':
+            await tell(bot, uid, T.GROUP_RIGHTS.format(title=title))
+        return
+    if row and row[0] != uid:
+        await tell(bot, uid, T.GROUP_OTHER.format(title=title))
+        return
+    try:
+        if (await bot.get_chat_member(chat.id, uid)).status not in ADMINS:
+            return
+    except TelegramError as error:
+        log.warning("إضافة جروب: %s", error)
+        return
+    if not now.can_delete_messages:
+        await tell(bot, uid, T.GROUP_RIGHTS.format(title=title))
+    if not row:
+        await db(store.add_group, chat.id, uid, (chat.title or '')[:80])
+        if now.can_delete_messages:
+            await tell(bot, uid, T.GROUP_ADDED.format(title=title) + ('' if await db(store.channels, uid, default=[]) else T.GUARD_NO_CHANNEL),
+                       home_key([(T.B_CHANNELS, 'go:channels', GREEN)]))
+        await save_backup(bot)
+
+
+async def is_group_admin(bot, chat, uid):
+    if time.time() - group_admins.get((chat, uid), 0) < 300:
+        return True
+    try:
+        if (await bot.get_chat_member(chat, uid)).status not in ADMINS:
+            return False
+    except TelegramError:
+        return True        # مش عارفين، فما نمسحش
+    if len(group_admins) > 5000:
+        group_admins.clear()
+    group_admins[chat, uid] = time.time()
+    return True
+
+
+async def drop_later(message, seconds):
+    await asyncio.sleep(seconds)
+    await remove(message)
+
+
+async def guard_group(update: Update, context: Context):
+    """في الجروبات المحمية: اللي مش مشترك رسالته تتمسح، ويتقاله يشترك."""
+    chat, user, message, query, bot = update.effective_chat, update.effective_user, update.message, update.callback_query, context.bot
+    if not chat or chat.type not in ('group', 'supergroup'):
+        return
+    if query and query.data == 'q:group':
+        row = await db(store.group, chat.id)
+        good = not row or not await unsubscribed(bot, row[0], user.id, fresh=True)
+        await query.answer(T.GROUP_OK if good else T.JOIN_NOT_YET, show_alert=not good)
+        raise ApplicationHandlerStop
+    if message and message.migrate_to_chat_id:
+        await db(store.move_group, chat.id, message.migrate_to_chat_id)
+        return
+    if not message or not user or user.is_bot or message.sender_chat or message.new_chat_members or message.left_chat_member:
+        return
+    row = await db(store.group, chat.id)
+    if not row or user.id == row[0]:
+        return
+    missing = await unsubscribed(bot, row[0], user.id)
+    if not missing or await is_group_admin(bot, chat.id, user.id):
+        return
+    try:
+        await message.delete()
+    except TelegramError as error:
+        log.warning("حماية جروب: %s", error)
+        raise ApplicationHandlerStop
+    if not asked_lately((chat.id, user.id)):
+        try:
+            note = await bot.send_message(chat.id, T.GROUP_ASK.format(name=html.escape(user.first_name or '')), disable_notification=True,
+                                          message_thread_id=message.message_thread_id if message.is_topic_message else None,
+                                          reply_markup=guard_keys(missing, 'q:group'))
+            task = asyncio.create_task(drop_later(note, 60))
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+        except TelegramError as error:
+            log.warning("حماية جروب: %s", error)
+    raise ApplicationHandlerStop
+
+
+# ---------- حماية الخاص للمستخدمين ----------
+user_links = {}      # رقم التوصيلة: (صاحبها, يقدر يرد, يقدر يمسح)
+
+
+def read_link(link):
+    rights = link.rights
+    user_links[link.id] = (link.user.id, bool(link.is_enabled and rights and rights.can_reply),
+                           bool(link.is_enabled and rights and (rights.can_delete_all_messages)))
+    return user_links[link.id]
+
+
+async def link_of(bot, link):
+    if link not in user_links:
+        if len(user_links) > 20000:
+            user_links.clear()
+        uid, _, _ = read_link(await bot.get_business_connection(link))
+        if uid != OWNER:
+            await db(store.set_guard, uid, link)
+    return user_links[link]
+
+
+async def user_connected(link, bot):
+    uid, reply, delete = read_link(link)
+    await db(store.seen, uid)
+    await db(store.set_guard, uid, link.id if link.is_enabled else '')
+    text = T.GUARD_LOST if not link.is_enabled else T.GUARD_LINKED if reply and delete else T.GUARD_RIGHTS
+    if link.is_enabled and not await db(store.channels, uid, default=[]):
+        text += T.GUARD_NO_CHANNEL
+    await tell(bot, uid, text, home_key([(T.B_CHANNELS, 'go:channels', GREEN)]))
+    await save_backup(bot)
+
+
+async def guard_private(message, bot, owner, reply, delete):
+    """رسالة في الخاص بتاع مستخدم موصّل البوت. محتواها ما بيتحفظش."""
+    user = message.from_user
+    if not user or message.sender_business_bot:
+        return
+    if user.id == owner:                 # هو اللي بيراسله، فمسموحله يرد من غير اشتراك
+        if message.chat.id != owner:
+            await db(store.add_friend, owner, message.chat.id)
+        return
+    guard = await db(store.guard, owner)
+    if user.is_bot or not reply or not delete or not guard or not guard[1] or await db(store.is_friend, owner, user.id, default=True):
+        return
+    missing = await unsubscribed(bot, owner, user.id)
+    if not missing:
+        return
+    await bot.delete_business_messages(message.business_connection_id, [message.message_id])
+    if not asked_lately((owner, user.id)):
+        await bot.send_message(message.chat.id, T.GUARD_ASK, business_connection_id=message.business_connection_id,
+                               reply_markup=guard_keys(missing, 'q:pm'))
+
+
+async def check_private(query, bot):
+    """زرار «اشتركت» في شات خاص."""
+    message = query.message
+    owner = (await link_of(bot, message.business_connection_id))[0]
+    if query.from_user.id == owner or await unsubscribed(bot, owner, query.from_user.id, fresh=True):
+        await query.answer('' if query.from_user.id == owner else T.JOIN_NOT_YET, show_alert=query.from_user.id != owner)
+        return
+    await query.answer()
+    await bot.edit_message_text(T.GUARD_OK, chat_id=message.chat.id, message_id=message.message_id,
+                                business_connection_id=message.business_connection_id)
+
+
 async def on_channel(update: Update, context: Context):
     query = update.callback_query
     uid = query.from_user.id
     await query.answer()
     page, _, value = query.data[2:].partition(':')
+    if page == 'how':
+        await edit(query.message, T.GUARD_HOW.format(bot=share['bot']), keyboard([(T.B_CHANNEL_CHECK, 'go:channels', BLUE)], [(T.B_BACK, 'go:channels', None)]))
+        return
+    if page == 'turn':
+        await db(store.turn_guard, uid)
+    if page in ('gdrop', 'gyes') and re.fullmatch(r'-?\d+', value):
+        group = await db(store.group, int(value))
+        if group and group[0] == uid and page == 'gdrop':
+            await edit(query.message, T.GROUP_DROP_ASK.format(title=html.escape(group[1])), keyboard(
+                [(T.B_CHANNEL_DROP_YES, f'c:gyes:{value}', RED)], [(T.B_BACK, 'go:channels', None)]))
+            return
+        if group and group[0] == uid:
+            await db(store.drop_group, int(value))
+            await leave(context.bot, int(value))
     row = await db(store.channel, int(value)) if re.fullmatch(r'-?\d+', value) else None
     if row and row[1] == uid and page == 'drop':
         await edit(query.message, *channel_ask(row[2], f'c:yes:{value}', 'go:channels'))
         return
     if row and row[1] == uid and page == 'yes':
         await db(store.drop_channel, row[0])
+        await leave(context.bot, row[0])
     await edit(query.message, *await channels_screen(uid))
 
 
@@ -2925,6 +3151,7 @@ def build():
     app = (Application.builder().token(TOKEN).concurrent_updates(16).post_init(set_menu).post_stop(before_stop)
            .defaults(Defaults(parse_mode=ParseMode.HTML, link_preview_options=LinkPreviewOptions(is_disabled=True)))
            .build())
+    app.add_handler(TypeHandler(Update, guard_group), group=-4)
     app.add_handler(TypeHandler(Update, personal), group=-3)
     app.add_handler(TypeHandler(Update, track), group=-2)
     app.add_handler(TypeHandler(Update, gate), group=-1)

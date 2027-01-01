@@ -26,6 +26,9 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS letters (id TEXT PRIMARY KEY, box TEXT NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL,"
     " body TEXT NOT NULL, code TEXT NOT NULL, link TEXT NOT NULL, added TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS channels (id BIGINT PRIMARY KEY, uid BIGINT NOT NULL, title TEXT NOT NULL, link TEXT NOT NULL, added TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS groups_ (id BIGINT PRIMARY KEY, uid BIGINT NOT NULL, title TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS guards (uid BIGINT PRIMARY KEY, link TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)",
+    "CREATE TABLE IF NOT EXISTS friends (uid BIGINT NOT NULL, peer BIGINT NOT NULL, PRIMARY KEY (uid, peer))",
     "CREATE TABLE IF NOT EXISTS visitors (uid BIGINT PRIMARY KEY, by_uid BIGINT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
 )
@@ -254,6 +257,46 @@ class Store:
 
     def visitors(self, uid):
         return self.run("SELECT COUNT(*) FROM visitors WHERE by_uid = ?", uid)[0][0]
+
+    # ---------- حماية الجروبات والخاص ----------
+    def add_group(self, chat_id, uid, title):
+        """يرجّع صاحب الحماية. أول واحد ضاف البوت هو صاحبها."""
+        self.run("INSERT INTO groups_ (id, uid, title) VALUES (?, ?, ?) ON CONFLICT (id) DO NOTHING", chat_id, uid, title)
+        return self.group(chat_id)[0]
+
+    def group(self, chat_id):
+        rows = self.run("SELECT uid, title FROM groups_ WHERE id = ?", chat_id)
+        return rows[0] if rows else None
+
+    def groups(self, uid):
+        return self.run("SELECT id, title FROM groups_ WHERE uid = ? ORDER BY title, id", uid)
+
+    def move_group(self, old, new):
+        row = self.group(old)
+        if row:
+            self.run("DELETE FROM groups_ WHERE id = ?", old)
+            self.add_group(new, *row)
+
+    def drop_group(self, chat_id):
+        self.run("DELETE FROM groups_ WHERE id = ?", chat_id)
+
+    def guard(self, uid):
+        """(رقم التوصيلة, شغالة) أو None لو مش موصّل الخاص."""
+        rows = self.run("SELECT link, active FROM guards WHERE uid = ?", uid)
+        return rows[0] if rows and rows[0][0] else None
+
+    def set_guard(self, uid, link):
+        self.run("INSERT INTO guards (uid, link) VALUES (?, ?) ON CONFLICT (uid) DO UPDATE SET link = excluded.link", uid, link)
+
+    def turn_guard(self, uid):
+        self.run("UPDATE guards SET active = 1 - active WHERE uid = ?", uid)
+
+    def add_friend(self, uid, peer):
+        if not self.is_friend(uid, peer):
+            self.run("INSERT INTO friends (uid, peer) VALUES (?, ?) ON CONFLICT (uid, peer) DO NOTHING", uid, peer)
+
+    def is_friend(self, uid, peer):
+        return bool(self.run("SELECT 1 FROM friends WHERE uid = ? AND peer = ?", uid, peer))
 
     # ---------- الإيميلات ----------
     def boxes(self, uid):
