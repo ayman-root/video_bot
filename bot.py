@@ -1784,7 +1784,7 @@ async def on_go(update: Update, context: Context):
     query = update.callback_query
     uid, page, message = query.from_user.id, query.data[3:], query.message
     back = keyboard([(T.B_BACK, 'go:home')])
-    if has_file(message) and page not in ('mute', 'joined'):      # زرار تحت نتيجة: النتيجة تفضل، واللوحة تفتح تحتها
+    if not getattr(message, 'text', None) and page not in ('mute', 'joined'):      # زرار تحت نتيجة (ستيكر أو ملف): النتيجة تفضل، واللوحة تفتح تحتها
         message = await panel(context.bot, uid, T.WORKING, fresh=True)
     if page == 'joined':
         if not await joined(context.bot, uid, fresh=True):

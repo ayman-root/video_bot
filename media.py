@@ -365,9 +365,18 @@ def read_qr(source):
     return '\n\n'.join(dict.fromkeys(found))
 
 
+def light(image, side):
+    """يصغّر الصورة وهي بتتفتح، عشان الصور الكبيرة ما توقّعش السيرفر."""
+    image.draft('RGB', (side, side))
+    if image.width * image.height > 40_000_000:
+        raise Problem(T.PHOTO_HUGE)
+    image.thumbnail((side, side))
+    return ImageOps.exif_transpose(image)
+
+
 def sticker(source, out):
     with Image.open(source) as image:
-        image = ImageOps.exif_transpose(image).convert('RGBA')
+        image = light(image, 1024).convert('RGBA')
         ratio = 512 / max(image.size)
         image = image.resize([max(1, round(s * ratio)) for s in image.size], Image.Resampling.LANCZOS)
         for quality in (90, 70, 50, 30):
@@ -380,8 +389,7 @@ def sticker(source, out):
 def add_page(source, pdf):
     """يضيف صورة للملف واحدة واحدة عشان الرام."""
     with Image.open(source) as image:
-        image = ImageOps.exif_transpose(image)
-        image.thumbnail((2000, 2000))
+        image = light(image, 2000)
         if image.mode in ('RGBA', 'LA', 'P'):
             image = image.convert('RGBA')
             page = Image.new('RGB', image.size, 'white')
