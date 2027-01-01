@@ -8,6 +8,8 @@ vault.py   الخزنة والحاسبة
 store.py   المستخدمين والإحصائيات
 """
 import asyncio
+import hashlib
+import hmac
 import html
 import io
 import json
@@ -15,6 +17,7 @@ import logging
 import os
 import re
 import secrets
+import signal
 import subprocess
 import threading
 import time
@@ -402,6 +405,11 @@ async def show_help(update: Update, context: Context):
 
 async def show_id(update: Update, context: Context):
     await update.message.reply_text(f"<code>{update.effective_user.id}</code>")
+
+
+async def wake(update: Update, context: Context):
+    """الرسالة نفسها هي اللي بتصحّي السيرفر، والرد بيأكد إنه صحي."""
+    await update.message.reply_text(T.AWAKE)
 
 
 async def qr_command(update: Update, context: Context):
@@ -2469,7 +2477,8 @@ async def set_menu(app):
     for work in (sweep(), keep_saving(app.bot), close_idle(app.bot), stay_awake()):
         tasks.add(asyncio.create_task(work))
     commands = [BotCommand('start', 'القائمة الرئيسية'), BotCommand('pdf', 'صور إلى PDF'),
-                BotCommand('phone', 'فحص رقم'), BotCommand('qr', 'عمل QR'), BotCommand('help', 'إزاي تستخدم البوت')]
+                BotCommand('phone', 'فحص رقم'), BotCommand('qr', 'عمل QR'), BotCommand('help', 'إزاي تستخدم البوت'),
+                BotCommand('wake', 'صحّي البوت')]
     try:
         await app.bot.set_my_commands(commands)
         if OWNER:
@@ -2487,7 +2496,7 @@ def build():
     app.add_handler(TypeHandler(Update, track), group=-2)
     app.add_handler(TypeHandler(Update, gate), group=-1)
     new, private = filters.UpdateType.MESSAGE, filters.ChatType.PRIVATE
-    for name, handler in (('start', start), ('help', show_help), ('id', show_id), ('qr', qr_command),
+    for name, handler in (('start', start), ('help', show_help), ('id', show_id), ('wake', wake), ('qr', qr_command),
                           ('pdf', pdf_command), ('phone', phone_command), ('admin', admin)):
         app.add_handler(CommandHandler(name, handler, filters=new & private))
     app.add_handler(MessageHandler(new & private & filters.CONTACT, contact_shared))
@@ -2501,6 +2510,54 @@ def build():
     return app
 
 
+# ---------- استقبال الرسايل ----------
+# تليجرام بيبعت الرسالة على لينك السيرفر، فلو نايم الرسالة نفسها بتصحّيه.
+HOST = os.environ.get('RENDER_EXTERNAL_URL', '').rstrip('/')
+HOOK_SECRET = hashlib.sha256(f'hook:{TOKEN}'.encode()).hexdigest()
+hook = {'app': None, 'loop': None}
+hook_ready, hook_lock = threading.Event(), threading.Lock()
+received = OrderedDict()         # تليجرام ممكن يكرر الرسالة لو السيرفر اتأخر وهو بيصحى
+
+
+@app_flask.route('/telegram', methods=['POST'])
+def telegram_hook():
+    if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token', '').encode(), HOOK_SECRET.encode()):
+        return '', 403
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get('update_id'), int):
+        return '', 400
+    if not hook_ready.wait(40):
+        return '', 503           # لسه بيصحى، تليجرام هيبعتها تاني
+    with hook_lock:
+        if data['update_id'] not in received:
+            update = Update.de_json(data, hook['app'].bot)
+            asyncio.run_coroutine_threadsafe(hook['app'].update_queue.put(update), hook['loop']).result(10)
+            received[data['update_id']] = True
+            while len(received) > 2000:
+                received.popitem(last=False)
+    return ''
+
+
+async def run_hook(app):
+    stop, loop = asyncio.Event(), asyncio.get_running_loop()
+    for sign in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sign, stop.set)
+    async with app:
+        await set_menu(app)
+        await app.start()
+        hook.update(app=app, loop=loop)
+        hook_ready.set()
+        try:
+            # بيفضل متسجل والبوت نايم، فما بنمسحوش وقت القفل
+            await app.bot.set_webhook(f'{HOST}/telegram', secret_token=HOOK_SECRET, allowed_updates=Update.ALL_TYPES)
+            print("البوت شغال ومستني الرسايل")
+            await stop.wait()
+        finally:
+            hook_ready.clear()
+            await app.stop()
+            await before_stop(app)
+
+
 def run_web():
     app_flask.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))
 
@@ -2510,6 +2567,9 @@ def main():
         raise SystemExit("ناقص TELEGRAM_BOT_TOKEN في إعدادات الاستضافة (Environment).")
     threading.Thread(target=run_web, daemon=True).start()
     print("البوت بيشتغل...")
+    if HOST.startswith('https://'):
+        asyncio.run(run_hook(build()))
+        return
     build().run_polling(drop_pending_updates=False, allowed_updates=Update.ALL_TYPES)
 
 
