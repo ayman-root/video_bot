@@ -268,7 +268,8 @@ async def home_screen(uid):
         [(T.K_PANEL, 'o:home', RED)] if OWNER and uid == OWNER else [],
         [(T.B_DOWNLOAD, 'go:dl')], *sections(),
         [(T.B_PHONE, 'go:phone'), (T.B_QR, 'go:qr')], [(T.B_CALC, 'go:calc'), (T.B_GUIDE, 'go:guide')],
-        [(T.B_EMAIL, 'go:email', GREEN)] if box.READY or OWNER and uid == OWNER else [],
+        ([(T.B_EMAIL, 'go:email', GREEN)] + ([(T.B_MY_PLAN, 'e:me', BLUE)] if box.READY and uid != OWNER else []))
+        if box.READY or OWNER and uid == OWNER else [],
         [(T.B_INVITE, 'go:invite', GREEN)] if await invites_on() else [],
         [(T.B_CHANNELS, 'go:channels', BLUE)],
         [(T.B_SHARE, 'go:share', None), (T.B_CONTACT, 'go:contact', None)],
@@ -3036,9 +3037,41 @@ def dollars(stars):
     return f'{stars / T.STARS_PER_DOLLAR:g}'
 
 
-def kind_screen(back='go:email'):
-    return T.EMAIL_KIND.format(free=T.MAX_BOXES, boxes=T.PLAN_BOXES, prices=price_list()), keyboard(
-        [(f'@{box.DOMAIN}', 'e:type', GREEN)], [(T.B_PLAN.format(boxes=T.PLAN_BOXES), 'e:plan', BLUE)], [(T.B_BACK, back, None)])
+async def my_room(uid):
+    """(المستخدم من المجاني, الباقات, اللي يقدر يعمله دلوقتي, وصل لحد اليوم)."""
+    rows, packs = await db(store.boxes, uid, default=[]), await db(store.packs, uid, default=[])
+    used, now = sum(1 for row in rows if not row[3]), time.time()
+    alive = [p for p in packs if p[2] > now]
+    room = max(0, T.MAX_BOXES - used) + sum(max(0, T.PLAN_BOXES - p[3]) for p in alive)
+    today_left = max(0, T.MAX_BOXES + T.PLAN_BOXES * len(packs) - await db(store.boxes_today, uid, default=0))
+    return used, packs, min(room, today_left), today_left < room
+
+
+async def kind_screen(uid, back='go:email'):
+    used, packs, _, _ = await my_room(uid)
+    alive = [p for p in packs if p[2] > time.time()]
+    mine = T.MY_SHORT.format(free=max(0, T.MAX_BOXES - used), all=T.MAX_BOXES, packs=T.MY_SHORT_PACKS.format(
+        left=sum(max(0, T.PLAN_BOXES - p[3]) for p in alive), all=T.PLAN_BOXES * len(alive)) if alive else '')
+    return T.EMAIL_KIND.format(mine=mine, boxes=T.PLAN_BOXES, prices=price_list()), keyboard(
+        [(f'@{box.DOMAIN}', 'e:type', GREEN)], [(T.B_PLAN.format(boxes=T.PLAN_BOXES), 'e:plan', BLUE)],
+        [(T.B_MY_PLAN, 'e:me', BLUE)], [(T.B_BACK, back, None)])
+
+
+async def my_plan_screen(uid):
+    """خطة المستخدم: المجاني وكل باقة، واللي فاضل في كل واحدة."""
+    used, packs, left, capped = await my_room(uid)
+    now = time.time()
+    lines = [T.MY_FREE.format(used=used, all=T.MAX_BOXES, left=max(0, T.MAX_BOXES - used))]
+    for number, (_, _, until, count) in enumerate(packs, 1):
+        days = int((until - now) // 86400)
+        lines.append(T.MY_PACK.format(number=number, used=count, all=T.PLAN_BOXES, left=max(0, T.PLAN_BOXES - count), until=day_of(until),
+                                      days=T.DAYS_LEFT.format(days=days) if days else T.DAYS_LAST)
+                     if until > now else T.MY_PACK_OVER.format(number=number, used=count, until=day_of(until)))
+    return T.MY_PLAN.format(kind=T.MY_KINDS[any(p[2] > now for p in packs)], lines='\n\n'.join(lines), left=left,
+                            note=T.MY_TODAY if capped else ''), keyboard(
+        [(T.B_EMAIL_NEW, 'e:new', GREEN)] if left else [], [(T.B_PLAN.format(boxes=T.PLAN_BOXES), 'e:plan', BLUE)],
+        *[[(T.B_PLAN_RENEW.format(number=number), f'e:again:{pack}', BLUE)] for number, (pack, *_) in enumerate(packs[:20], 1)],
+        [(T.B_BACK, 'go:email', None)])
 
 
 BOXES_PAGE = 10
@@ -3049,7 +3082,7 @@ async def emails_screen(uid, page=0):
         return mailbox_screen() if uid == OWNER else (T.EMAIL_OFF, home_key())
     rows = await db(store.boxes, uid, default=[])
     if not rows:
-        return kind_screen('go:home')
+        return await kind_screen(uid, 'go:home')
     packs, now = await db(store.packs, uid, default=[]), time.time()
     used = sum(1 for row in rows if not row[3])
     lines = [T.EMAILS_FREE.format(used=used, free='∞' if uid == OWNER else T.MAX_BOXES)] + [
@@ -3062,6 +3095,7 @@ async def emails_screen(uid, page=0):
     return T.EMAILS.format(packs='\n'.join(lines)), keyboard(
         *keys, turn_keys(start // BOXES_PAGE, len(rows), BOXES_PAGE, 'e:list:{}'),
         [(T.B_EMAIL_NEW, 'e:new', GREEN)] if await free_place(uid) is not None else [],
+        [(T.B_MY_PLAN, 'e:me', BLUE)] if uid != OWNER else [],
         [(T.B_PLAN.format(boxes=T.PLAN_BOXES), 'e:plan', GREEN)] if uid != OWNER else [],
         *[[(T.B_PLAN_RENEW.format(number=number), f'e:again:{pack}', BLUE)] for number, (pack, *_) in enumerate(packs[:20], 1)],
         [(T.B_BACK, 'go:home')])
@@ -3116,12 +3150,12 @@ async def free_place(uid):
     """مكان الإيميل الجديد: '' مجاني، أو رقم باقة فيها مكان، أو None لو مفيش."""
     if uid == OWNER:
         return ''
-    rows, packs = await db(store.boxes, uid, default=[]), [p for p in await db(store.packs, uid, default=[]) if p[2] > time.time()]
-    if await db(store.boxes_today, uid, default=0) >= T.MAX_BOXES + T.PLAN_BOXES * len(packs):
+    rows, packs = await db(store.boxes, uid, default=[]), await db(store.packs, uid, default=[])
+    if await db(store.boxes_today, uid, default=0) >= T.MAX_BOXES + T.PLAN_BOXES * len(packs):      # باللي خلص كمان، عشان اللي دفع ما يتحسبش عليه
         return None
     if sum(1 for row in rows if not row[3]) < T.MAX_BOXES:
         return ''
-    room = [p for p in packs if p[3] < T.PLAN_BOXES]
+    room = [p for p in packs if p[2] > time.time() and p[3] < T.PLAN_BOXES]
     return max(room, key=lambda p: p[2])[0] if room else None
 
 
@@ -3389,6 +3423,8 @@ async def on_email(update: Update, context: Context):
         await edit(message, T.EMAIL_OFF, home_key())
     elif page in ('plan', 'again') or page == 'pick' and value.partition(':')[0] not in T.PLANS:
         await edit(message, *await plan_screen(uid, value if page == 'again' else ''))
+    elif page == 'me' and uid != OWNER:
+        await edit(message, *await my_plan_screen(uid))
     elif page == 'list':
         await edit(message, *await emails_screen(uid, int(value or 0)))
     elif page == 'pick':
@@ -3397,7 +3433,7 @@ async def on_email(update: Update, context: Context):
     elif page in ('new', 'type') and await email_full(uid):
         await edit(message, *limit_screen())
     elif page == 'new':
-        await edit(message, *kind_screen())
+        await edit(message, *await kind_screen(uid))
     elif page == 'type':
         context.user_data['wait'] = ('email',)
         await edit(message, T.EMAIL_ASK.format(domain=box.DOMAIN),
