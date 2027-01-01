@@ -116,7 +116,7 @@ def color(data):
 
 def button(text, data, style=''):
     style = color(data) if style == '' else style
-    return InlineKeyboardButton(text, url=data, style=style) if data.startswith('https://') else \
+    return InlineKeyboardButton(text, url=data, style=style) if data.startswith(('https://', 'tg://')) else \
         InlineKeyboardButton(text, callback_data=data, style=style)
 
 
@@ -2054,14 +2054,20 @@ def turn_keys(page, count, size, link):
         [(T.B_NEXT, link.format(page + 1), None)] if page + 1 < pages else [])
 
 
+def chat_key(uid, username):
+    """يفتح الشات الخاص. اللي مالوش يوزر بيتفتح من شاشة لوحده، عشان تليجرام ممكن يرفض الزرار."""
+    return T.B_PM_OPEN, f'https://t.me/{username}' if username else f'o:chat:{uid}', BLUE
+
+
 async def inbox_screen(page=0):
     """أسامي اللي بعتوا بس، والرسايل ما تظهرش غير لما يدوس على الاسم."""
     count, new = await db(store.mail_count, default=(0, 0))
     people, start, rows = await db(store.mail_people, max(0, page) * PAGE, PAGE, default=(0, 0, []))
     keys = [[((T.INBOX_PERSON_NEW if fresh else T.INBOX_PERSON).format(name=(name or T.NO_NAME)[:30], count=total, new=fresh),
-              f'o:mail:{uid}:0', GREEN if fresh else None)] for uid, name, _, total, fresh, _ in rows]
+              f'o:mail:{uid}:0', GREEN if fresh else None), chat_key(uid, username)] for uid, name, username, total, fresh, _ in rows]
     text = T.INBOX.format(count=count, new=new) if rows else T.INBOX_NONE
-    return text, keyboard(*keys, turn_keys(start // PAGE, people, PAGE, 'o:inbox:{}'), [(T.B_BACK, 'o:home')])
+    return text, keyboard(*keys, turn_keys(start // PAGE, people, PAGE, 'o:inbox:{}'),
+                          [(T.B_MAIL_CLEAR, 'o:clear', RED)] if rows else [], [(T.B_BACK, 'o:home')])
 
 
 async def mail_screen(uid, page=0):
@@ -2086,8 +2092,8 @@ async def mail_screen(uid, page=0):
                           username=f'@{html.escape(username)}' if username else T.NO_USERNAME)
     return text, keyboard(*[keys[n:n + 2] for n in range(0, len(keys), 2)],
                           turn_keys(start // MAILS_PAGE, count, MAILS_PAGE, f'o:mail:{uid}:{{}}'), reply,
-                          ([(T.B_PM_OPEN, f'https://t.me/{username}', BLUE)] if username else []) + [
-                              (T.B_MAIL_DROP, f'o:drop:{uid}', RED)], [(T.B_BACK, 'o:inbox:0', None)])
+                          [chat_key(uid, username),
+                           (T.B_MAIL_DROP, f'o:drop:{uid}', RED)], [(T.B_BACK, 'o:inbox:0', None)])
 
 
 async def open_mail(query, bot, key):
@@ -2330,6 +2336,22 @@ async def on_admin(update: Update, context: Context):
         name = html.escape(rows[0][1] or T.NO_NAME) if rows else T.NO_NAME
         await edit(message, T.MAIL_DROP_ASK.format(name=name), keyboard(
             [(T.B_MAIL_DROP_YES, f'o:dropyes:{value}', RED)], [(T.B_BACK, f'o:mail:{value}:0', None)]))
+    elif page == 'chat':
+        person = await db(store.person, value) or {'id': int(value), 'name': '', 'username': ''}
+        back = [(T.B_REPLY, f'o:reply:{value}', GREEN)], [(T.B_BACK, f'o:mail:{value}:0', None)]
+        if not await edit(message, T.CHAT_OPEN.format(name=label(person)),
+                          keyboard([(T.B_PM_OPEN, f'tg://user?id={value}', BLUE)], *back)):
+            await edit(message, T.CHAT_CLOSED.format(name=label(person)), keyboard(*back))
+    elif page == 'clear':
+        count, last = await db(store.mail_last, default=(0, ''))
+        if not count:
+            await edit(message, *await inbox_screen())
+            return
+        await edit(message, T.MAIL_CLEAR_ASK.format(count=count), keyboard(
+            [(T.B_MAIL_CLEAR_YES, f'o:clearyes:{last}', RED)], [(T.B_BACK, 'o:inbox:0', None)]))
+    elif page == 'clearyes':
+        await db(store.clear_mails, value)        # اللي وصل بعد سؤال التأكيد بيفضل
+        await edit(message, *await inbox_screen())
     elif page == 'dropyes':
         await db(store.drop_mails, int(value))
         await edit(message, *await inbox_screen())

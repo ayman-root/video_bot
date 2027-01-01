@@ -207,6 +207,14 @@ class Store:
     def drop_mails(self, uid):
         self.run("DELETE FROM mails WHERE uid = ?", uid)
 
+    def mail_last(self):
+        """(عدد الرسايل, وقت آخر رسالة)."""
+        row = self.run("SELECT COUNT(*), COALESCE(MAX(added), '') FROM mails")[0]
+        return int(row[0]), row[1]
+
+    def clear_mails(self, until):
+        self.run("DELETE FROM mails WHERE added <= ?", until)
+
     # ---------- الدعوات ----------
     def invite(self, uid, by):
         """يسجّل الدعوة لو المدعو جديد فعلًا واللي دعاه مستخدم حقيقي."""
