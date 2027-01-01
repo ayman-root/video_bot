@@ -3204,7 +3204,7 @@ async def pay(update: Update, context: Context):
     if ask:
         code = ask.invoice_payload.removeprefix('plan:')
         good = code in T.PLANS and ask.currency == 'XTR' and ask.total_amount == T.PLANS[code][2] and box.READY
-        await ask.answer(ok=good, error_message=None if good else T.PAY_BAD)
+        await ask.answer(ok=good, error_message=None if good else T.PLAN_BAD)
         raise ApplicationHandlerStop
     paid = message and message.successful_payment
     if not paid:
@@ -3347,7 +3347,7 @@ async def on_email(update: Update, context: Context):
         await edit(message, *await emails_screen(uid))
 
 
-async def deliver(bot, mark, raw):
+async def deliver_letter(bot, mark, raw):
     """يحفظ الرسالة عند أصحابها ويبعتها لهم. رسايل الأسامي اللي مش في البوت بتتساب في الصندوق."""
     try:
         names, letter = await asyncio.to_thread(box.read, raw)
@@ -3377,7 +3377,7 @@ async def check_mail(bot, mailbox):
     marks = json.loads(await asyncio.to_thread(store.get, 'mail_marks') or '{}')
     for folder, mark, raw in await on_mail_thread(mailbox.new, marks):
         if raw:
-            await deliver(bot, f'{folder}:{mark}', raw)
+            await deliver_letter(bot, f"{folder}:{mark}", raw)
         marks[folder] = mark
         await asyncio.to_thread(store.put, 'mail_marks', json.dumps(marks))
 
