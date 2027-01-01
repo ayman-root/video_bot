@@ -241,6 +241,27 @@ PHONE_FREE, PHONE_VOIP, PHONE_OTHER, PHONE_UNKNOWN = "رقم مجاني", "رق�
 B_WHATSAPP, B_COPY, B_AGAIN = "💬 افتح واتساب", "📋 انسخ الرقم", "🔄 رقم تاني"
 
 # ---------- الحاسبة (والخزنة المتخفية جواها) ----------
+# ---------- الإيميلات ----------
+MAX_BOXES = 3            # أقصى عدد إيميلات لكل مستخدم، ونفس الرقم أقصى إنشاء في اليوم
+B_EMAIL = "📧 إيميلاتي"
+B_EMAIL_NEW, B_EMAIL_RANDOM = "➕ إيميل جديد", "🎲 اختارلي اسم"
+B_EMAIL_COPY, B_CODE_COPY, B_LINK_OPEN = "📋 نسخ الإيميل", "📋 نسخ الكود {code}", "🔗 افتح لينك التأكيد"
+B_EMAIL_DROP, B_EMAIL_DROP_YES, B_EMAIL_REFRESH = "🗑 حذف الإيميل", "🗑 أيوه، احذفه", "🔄 تحديث"
+B_LETTER_BOX = "📥 كل رسايل الإيميل"
+EMAILS = "<b>📧 إيميلاتك</b>\n\nاعمل إيميل بالاسم اللي تختاره، وأي رسالة أو كود يجيله هيوصلك هنا.\n\n<i>إيميلاتك: {count} من {limit}</i>"
+EMAIL_ASK = "<b>➕ إيميل جديد</b>\n\nاكتب الاسم اللي عايزه بحروف إنجليزي أو أرقام:\n<code>ahmed2027</code>\n\nوهيبقى:\n<code>ahmed2027@{domain}</code>"
+EMAIL_BAD = "الاسم ده مش مظبوط.\n\nاكتب من 3 لـ 30 حرف إنجليزي أو رقم، ومسموح بالنقطة والشرطة في النص."
+EMAIL_TAKEN = "الاسم ده محجوز. جرّب اسم تاني."
+EMAIL_LIMIT = "وصلت للحد: {limit} إيميلات لكل مستخدم، و{limit} جداد في اليوم."
+EMAIL_BOX = "<b>📧</b> <code>{address}</code>\n\nعدد الرسايل: <b>{count}</b>\n\n<i>دوس على أي رسالة تقراها.</i>"
+EMAIL_EMPTY = "<b>📧</b> <code>{address}</code>\n\n✅ الإيميل شغال، ومستني أول رسالة.\nانسخه واستخدمه، والكود هيوصلك هنا."
+EMAIL_DROP_ASK = "<b>🗑 تحذف</b> <code>{address}</code><b>؟</b>\n\nرسايله هتتمسح، ومش هتستقبل عليه أكواد. لو عامل بيه حسابات، غيّر إيميلها الأول."
+EMAIL_OFF = "خدمة الإيميلات مش متاحة دلوقتي."
+LETTER = "<b>📨 {subject}</b>\n\nمن: {sender}\nإلى: <code>{address}</code>{code}\n\n<blockquote expandable>{body}</blockquote>"
+LETTER_CODE = "\n\n🔑 الكود: <code>{code}</code>"
+LETTER_NO_SUBJECT, LETTER_EMPTY, LETTER_GONE = "من غير عنوان", "الرسالة مفيهاش كلام.", "الرسالة دي اتمسحت."
+ADMIN_MAIL_SETUP = "📧 الإيميلات مش متفعلة: ناقص <code>MAIL_USER</code> و<code>MAIL_PASSWORD</code> في Render.\n\n"
+ADMIN_MAIL_ERROR = "⚠️ صندوق الإيميلات مش بيفتح: <code>{error}</code>\n\n"
 B_CALC = "🧮 حاسبة"
 CALC = "<b>🧮 الحاسبة</b>\n\nاكتب العملية، مثلًا:\n<code>250 * 3 + 100</code>"
 CALC_BAD = "مش قادر أحسبها. اكتبها كده: <code>120 / 4</code>"

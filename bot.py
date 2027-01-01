@@ -36,6 +36,7 @@ from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, ContextTypes, Defaults,
                           MessageHandler, TypeHandler, filters)
 
+import box
 import docs
 import media
 import phone
@@ -263,6 +264,7 @@ async def home_screen(uid):
     return T.HOME, keyboard(
         [(T.B_DOWNLOAD, 'go:dl')], *sections(),
         [(T.B_PHONE, 'go:phone'), (T.B_QR, 'go:qr')], [(T.B_CALC, 'go:calc'), (T.B_GUIDE, 'go:guide')],
+        [(T.B_EMAIL, 'go:email', GREEN)] if box.READY else [],
         [(T.B_INVITE, 'go:invite', GREEN)] if await invites_on() else [],
         [(T.B_SHARE, 'go:share', None), (T.B_CONTACT, 'go:contact', None)],
         [(T.B_NOTIFY_OFF, 'go:notify', RED) if state == MUTED else (T.B_NOTIFY_ON, 'go:notify', None)])
@@ -484,6 +486,9 @@ async def on_text(update: Update, context: Context):
         return
     if wait and wait[0] == 'wallet' and message.text:
         await read_wallet(message, context, wait[1])
+        return
+    if wait and wait[0] == 'email' and message.text and not re.search(r'https?://', text):
+        await make_email(message, context, text)
         return
     if wait and wait[0] == 'find' and uid == OWNER and message.text and not re.search(r'https?://', text):
         await step(message, *await find_screen(text))      # يفضل مستني، عشان يقدر يبحث تاني على طول
@@ -1810,6 +1815,8 @@ async def on_go(update: Update, context: Context):
         await edit(message, *await invite_screen(uid))
     elif page == 'share':
         await edit(message, *share_screen(uid))
+    elif page == 'email':
+        await edit(message, *await emails_screen(uid))
     elif page == 'sendref':
         await edit(message, *(share_screen(uid, invite=True) if await invites_on() else await invite_screen(uid)))
     elif page == 'guide':
@@ -2029,6 +2036,10 @@ async def admin_screen(bot):
     if force and not await can_check(bot):
         warning += T.ADMIN_NOT_IN_CHANNEL.format(channel=T.CHANNEL)
     personal_on = await db(store.get, 'pm', '1', default='') == '1' and await db(store.get, 'pm_link', default='')
+    if not box.READY:
+        warning += T.ADMIN_MAIL_SETUP
+    elif mail_state['error']:
+        warning += T.ADMIN_MAIL_ERROR.format(error=html.escape(mail_state['error']))
     people, paid, asked = await db(store.invite_totals, default=([], 0, 0))
     good = sum(used + new for used, new in people)
     if good or paid:
@@ -2462,6 +2473,148 @@ async def before_stop(app):
     await save_backup(app.bot)
 
 
+# ---------- الإيميلات ----------
+mail_state = {'error': ''}
+LETTERS_PAGE = 6
+
+
+def address_of(name):
+    return f'{name}@{box.DOMAIN}'
+
+
+def copy_key(text, value):
+    return InlineKeyboardButton(text, copy_text=CopyTextButton(value), style=GREEN)
+
+
+async def emails_screen(uid):
+    if not box.READY:
+        return T.EMAIL_OFF, home_key()
+    rows = await db(store.boxes, uid, default=[])
+    keys = [[(('🔴 ' if fresh else '') + f'{address_of(name)}  ({count})', f'e:box:{name}:0', GREEN if fresh else BLUE)]
+            for name, count, fresh in rows]
+    return T.EMAILS.format(count=len(rows), limit=T.MAX_BOXES), keyboard(
+        *keys, [(T.B_EMAIL_NEW, 'e:new', GREEN)] if len(rows) < T.MAX_BOXES else [], [(T.B_BACK, 'go:home')])
+
+
+async def box_screen(uid, name, page=0):
+    if await db(store.box_owner, name) != uid:
+        return await emails_screen(uid)
+    count, start, rows = await db(store.letters, name, max(0, page) * LETTERS_PAGE, LETTERS_PAGE, default=(0, 0, []))
+    keys = [[(('' if seen else '🔴 ') + (f'🔑 {code} · ' if code else '') + (subject or T.LETTER_NO_SUBJECT)[:40], f'e:read:{key}',
+              None if seen else GREEN)] for key, _, subject, code, seen in rows]
+    markup = keyboard(*keys, turn_keys(start // LETTERS_PAGE, count, LETTERS_PAGE, f'e:box:{name}:{{}}'),
+                      [(T.B_EMAIL_REFRESH, f'e:box:{name}:0', BLUE), (T.B_EMAIL_DROP, f'e:drop:{name}', RED)], [(T.B_BACK, 'go:email', None)])
+    text = (T.EMAIL_BOX if rows else T.EMAIL_EMPTY).format(address=address_of(name), count=count)
+    return text, InlineKeyboardMarkup([[copy_key(T.B_EMAIL_COPY, address_of(name))], *markup.inline_keyboard])
+
+
+def letter_screen(name, sender, subject, body, code, link):
+    text = T.LETTER.format(subject=html.escape(subject or T.LETTER_NO_SUBJECT), sender=html.escape(sender), address=address_of(name),
+                           code=T.LETTER_CODE.format(code=code) if code else '', body=html.escape(body or T.LETTER_EMPTY))
+    rows = keyboard([(T.B_LINK_OPEN, link, BLUE)] if link else [], [(T.B_LETTER_BOX, f'e:box:{name}:0', None)]).inline_keyboard
+    return text, InlineKeyboardMarkup([*([[copy_key(T.B_CODE_COPY.format(code=code), code)]] if code else []), *rows])
+
+
+async def make_email(message, context, text):
+    """المستخدم كتب الاسم. بيفضل مستني لو الاسم ما نفعش."""
+    uid, name = message.from_user.id, box.clean_name(text)
+    retry = keyboard([(T.B_EMAIL_RANDOM, 'e:random', BLUE)], [(T.B_BACK, 'go:email', None)])
+    if not name:
+        await step(message, T.EMAIL_BAD, retry)
+        return
+    if await email_full(uid):
+        context.user_data.pop('wait', None)
+        await step(message, T.EMAIL_LIMIT.format(limit=T.MAX_BOXES), keyboard([(T.B_BACK, 'go:email', None)]))
+        return
+    if box.taken_by_us(name) or not await db(store.add_box, name, uid, default=False):
+        await step(message, T.EMAIL_TAKEN, retry)
+        return
+    context.user_data.pop('wait', None)
+    await step(message, *await box_screen(uid, name))
+    await save_backup(context.bot)          # على طول، عشان الإيميل ما يضيعش لو السيرفر وقف
+
+
+async def email_full(uid):
+    if uid == OWNER:
+        return False
+    return len(await db(store.boxes, uid, default=[])) >= T.MAX_BOXES or await db(store.boxes_today, uid, default=0) >= T.MAX_BOXES
+
+
+async def on_email(update: Update, context: Context):
+    query = update.callback_query
+    uid, message = query.from_user.id, query.message
+    await query.answer()
+    context.user_data.pop('wait', None)
+    page, _, value = query.data[2:].partition(':')
+    if not box.READY:
+        await edit(message, T.EMAIL_OFF, home_key())
+    elif page in ('new', 'random') and await email_full(uid):
+        await edit(message, T.EMAIL_LIMIT.format(limit=T.MAX_BOXES), keyboard([(T.B_BACK, 'go:email', None)]))
+    elif page == 'new':
+        context.user_data['wait'] = ('email',)
+        await edit(message, T.EMAIL_ASK.format(domain=box.DOMAIN),
+                   keyboard([(T.B_EMAIL_RANDOM, 'e:random', BLUE)], [(T.B_BACK, 'go:email', None)]))
+    elif page == 'random':
+        name = box.random_name()
+        await db(store.add_box, name, uid)
+        await edit(message, *await box_screen(uid, name))
+        await save_backup(context.bot)
+    elif page == 'box':
+        name, _, number = value.partition(':')
+        await edit(message, *await box_screen(uid, name, int(number or 0)))
+    elif page == 'read':
+        row = await db(store.letter, value, uid)
+        await edit(message, *(letter_screen(*row[:6]) if row else (T.LETTER_GONE, keyboard([(T.B_BACK, 'go:email', None)]))))
+    elif page == 'drop' and await db(store.box_owner, value) == uid:
+        await edit(message, T.EMAIL_DROP_ASK.format(address=address_of(value)), keyboard(
+            [(T.B_EMAIL_DROP_YES, f'e:dropyes:{value}', RED)], [(T.B_BACK, f'e:box:{value}:0', None)]))
+    else:
+        if page == 'dropyes':
+            await db(store.drop_box, value, uid)
+        await edit(message, *await emails_screen(uid))
+
+
+async def deliver(bot, mark, raw):
+    """يحفظ الرسالة عند أصحابها ويبعتها لهم. رسايل الأسامي اللي مش في البوت بتتساب في الصندوق."""
+    try:
+        names, letter = await asyncio.to_thread(box.read, raw)
+    except Exception:
+        log.exception("رسالة إيميل مش مقروءة")
+        return
+    for name in names:
+        uid = await asyncio.to_thread(store.box_owner, name)
+        key = hashlib.sha256(f'{mark}:{name}'.encode()).hexdigest()[:20]
+        if uid is None or not await asyncio.to_thread(store.add_letter, key, name, *letter.values()):
+            continue
+        try:
+            text, markup = letter_screen(name, *letter.values())
+            await bot.send_message(uid, text, reply_markup=markup)
+        except TelegramError as error:
+            log.warning("توصيل إيميل: %s", type(error).__name__)      # محفوظة في إيميلاته على أي حال
+
+
+async def check_mail(bot, mailbox):
+    marks = json.loads(await asyncio.to_thread(store.get, 'mail_marks') or '{}')
+    for folder, mark, raw in await asyncio.to_thread(mailbox.new, marks):
+        if raw:
+            await deliver(bot, f'{folder}:{mark}', raw)
+        marks[folder] = mark
+        await asyncio.to_thread(store.put, 'mail_marks', json.dumps(marks))
+
+
+async def watch_mail(bot):
+    mailbox = box.Mailbox()
+    while True:
+        try:
+            await check_mail(bot, mailbox)
+            mail_state['error'] = ''
+            await asyncio.sleep(8)
+        except Exception as error:
+            mail_state['error'] = f'{type(error).__name__}: {error}'[:150]
+            log.warning("صندوق الإيميلات: %s", mail_state['error'])
+            await asyncio.sleep(60)
+
+
 # ---------- التشغيل ----------
 async def on_error(update, context):
     log.error("خطأ في البوت", exc_info=context.error)
@@ -2496,7 +2649,7 @@ async def set_menu(app):
         await app.bot.do_api_request('setMySettings', api_kwargs={'can_connect_to_business': True})
     except TelegramError as error:
         log.warning("تفعيل التوصيل بالخاص: %s", error)
-    for work in (sweep(), keep_saving(app.bot), close_idle(app.bot), stay_awake()):
+    for work in (sweep(), keep_saving(app.bot), close_idle(app.bot), stay_awake(), *([watch_mail(app.bot)] if box.READY else [])):
         tasks.add(asyncio.create_task(work))
     commands = [BotCommand('start', 'القائمة الرئيسية'), BotCommand('pdf', 'صور إلى PDF'),
                 BotCommand('phone', 'فحص رقم'), BotCommand('qr', 'عمل QR'), BotCommand('help', 'إزاي تستخدم البوت'),
@@ -2525,7 +2678,7 @@ def build():
     files = filters.AUDIO | filters.VOICE | filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.VIDEO_NOTE | filters.Document.ALL
     app.add_handler(MessageHandler(new & private & files & ~filters.CaptionRegex(r'https?://'), on_media))
     app.add_handler(MessageHandler(new & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_text))
-    for pattern, handler in ((r'^d:[hmlac]:', on_download), (r'^(a:|v:(tools|back)$)', on_under_video), (r'^v:', on_vault), (r'^r:', on_reset), (r'^i:', on_invite), (r'^[ts]:', on_tool),
+    for pattern, handler in ((r'^d:[hmlac]:', on_download), (r'^(a:|v:(tools|back)$)', on_under_video), (r'^v:', on_vault), (r'^r:', on_reset), (r'^i:', on_invite), (r'^e:', on_email), (r'^[ts]:', on_tool),
                              (r'^p:', on_photo_tool), (r'^f:', on_doc), (r'^go:', on_go), (r'^o:', on_admin), (r'', on_old)):
         app.add_handler(CallbackQueryHandler(handler, pattern=pattern))
     app.add_error_handler(on_error)

@@ -22,6 +22,9 @@ SCHEMA = (
     " state TEXT NOT NULL, day TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS mails (id TEXT PRIMARY KEY, uid BIGINT NOT NULL, name TEXT NOT NULL, username TEXT NOT NULL,"
     " kind TEXT NOT NULL, body TEXT NOT NULL, file_id TEXT NOT NULL, added TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS boxes (name TEXT PRIMARY KEY, uid BIGINT NOT NULL, added TEXT NOT NULL, gone INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS letters (id TEXT PRIMARY KEY, box TEXT NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL,"
+    " body TEXT NOT NULL, code TEXT NOT NULL, link TEXT NOT NULL, added TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
 )
 ON, MUTED, BLOCKED = 0, 1, 2
@@ -214,6 +217,58 @@ class Store:
 
     def clear_mails(self, until):
         self.run("DELETE FROM mails WHERE added <= ?", until)
+
+    # ---------- الإيميلات ----------
+    def boxes(self, uid):
+        """[(الاسم, كل الرسايل, الجديد)]."""
+        return self.run("SELECT b.name, COUNT(l.id), COALESCE(SUM(CASE WHEN l.seen = 0 THEN 1 ELSE 0 END), 0) FROM boxes b"
+                        " LEFT JOIN letters l ON l.box = b.name WHERE b.uid = ? AND b.gone = 0"
+                        " GROUP BY b.name, b.added ORDER BY b.added, b.name", uid)
+
+    def boxes_today(self, uid):
+        return self.run("SELECT COUNT(*) FROM boxes WHERE uid = ? AND added LIKE ?", uid, today() + '%')[0][0]
+
+    def box_owner(self, name):
+        """صاحب الإيميل الشغال، أو None."""
+        rows = self.run("SELECT uid FROM boxes WHERE name = ? AND gone = 0", name)
+        return rows[0][0] if rows else None
+
+    def add_box(self, name, uid):
+        """True لو بقى بتاعه. الاسم اللي اتحذف بيفضل محجوز لصاحبه، عشان محدش ياخد حساباته."""
+        added = datetime.now(ZoneInfo('Africa/Cairo')).strftime('%Y-%m-%d %H:%M:%S.%f')
+        self.run("INSERT INTO boxes (name, uid, added) VALUES (?, ?, ?) ON CONFLICT (name) DO NOTHING", name, uid, added)
+        self.run("UPDATE boxes SET gone = 0 WHERE name = ? AND uid = ?", name, uid)
+        return self.box_owner(name) == uid
+
+    def drop_box(self, name, uid):
+        if self.box_owner(name) == uid:
+            self.run("UPDATE boxes SET gone = 1 WHERE name = ?", name)
+            self.run("DELETE FROM letters WHERE box = ?", name)
+
+    def add_letter(self, key, name, sender, subject, body, code, link):
+        """True لو الرسالة جديدة. بنحتفظ بآخر 30 رسالة لكل إيميل."""
+        if self.run("SELECT 1 FROM letters WHERE id = ?", key):
+            return False
+        added = datetime.now(ZoneInfo('Africa/Cairo')).strftime('%Y-%m-%d %H:%M:%S.%f')
+        self.run("INSERT INTO letters (id, box, sender, subject, body, code, link, added) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                 key, name, sender, subject, body, code, link, added)
+        self.run("DELETE FROM letters WHERE box = ? AND id NOT IN"
+                 " (SELECT id FROM letters WHERE box = ? ORDER BY added DESC, id LIMIT 30)", name, name)
+        return True
+
+    def letters(self, name, start, count):
+        size = self.run("SELECT COUNT(*) FROM letters WHERE box = ?", name)[0][0]
+        start = max(0, min(start, (size - 1) // count * count))
+        return size, start, self.run("SELECT id, sender, subject, code, seen FROM letters WHERE box = ?"
+                                     " ORDER BY added DESC, id LIMIT ? OFFSET ?", name, count, start)
+
+    def letter(self, key, uid):
+        """الرسالة لصاحب الإيميل بس."""
+        rows = self.run("SELECT l.box, l.sender, l.subject, l.body, l.code, l.link, l.added FROM letters l JOIN boxes b"
+                        " ON b.name = l.box WHERE l.id = ? AND b.uid = ? AND b.gone = 0", key, uid)
+        if rows:
+            self.run("UPDATE letters SET seen = 1 WHERE id = ?", key)
+        return rows[0] if rows else None
 
     # ---------- الدعوات ----------
     def invite(self, uid, by):

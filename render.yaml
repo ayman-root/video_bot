@@ -13,5 +13,9 @@ services:
         sync: false
       - key: DATABASE_URL
         sync: false
+      - key: MAIL_USER
+        sync: false
+      - key: MAIL_PASSWORD
+        sync: false
       - key: VAULT_SECRET
         generateValue: true
