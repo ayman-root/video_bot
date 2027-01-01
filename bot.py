@@ -24,8 +24,9 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from collections import OrderedDict
-from datetime import date
+from datetime import date, datetime
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import segno
 from flask import Flask, Response, request
@@ -2178,7 +2179,7 @@ async def track(update: Update, context: Context):
     if not (update.message or query):
         return
     if query and chat.type == 'private' and query.message and query.message.text and not (query.data or '').startswith(
-            ('go:mute', 'go:contact_new', 'o:reply', 'v:del', 'i:paid', 'i:no', 'o:hide', 'e:open')):
+            ('go:mute', 'go:contact_new', 'o:reply', 'v:del', 'i:paid', 'i:no', 'o:hide', 'e:open', 'o:order')):
         old = panels.get(user.id)
         panels[user.id] = query.message
         if old and old.message_id != query.message.message_id:
@@ -2230,6 +2231,7 @@ async def admin_screen(bot):
         [(T.B_USERS.format(count=numbers['users']), 'o:count', BLUE)],
         [((T.B_INBOX_NEW if new_mails else T.B_INBOX).format(count=mails, new=new_mails), 'o:inbox:0', GREEN if new_mails else BLUE)],
         [(T.B_ALL_CHANNELS.format(count=channels), 'o:channels:0', BLUE)] if channels else [],
+        [(T.B_SUBS.format(count=(await db(store.plans, int(time.time()), 0, 1, default=(0, 0, [])))[0]), 'o:subs:0', BLUE)] if box.READY else [],
         [(T.B_ADMIN_MAILBOX, 'o:mailbox', BLUE if box.READY else GREEN)],
         [(T.B_SEND, 'o:send', GREEN), (T.B_REFRESH, 'o:home', BLUE)],
         [(T.B_INV_ON, 'o:invites', GREEN) if await invites_on() else (T.B_INV_OFF, 'o:invites', RED)],
@@ -2375,7 +2377,8 @@ async def user_screen(uid, back='0:all'):
         'username': f"@{html.escape(person['username'])}" if person['username'] else T.NO_USERNAME})
     can = person['state'] == ON and person['id'] != OWNER
     chat = [(T.B_PM_OPEN, f"https://t.me/{person['username']}", BLUE)] if person['username'] and person['id'] != OWNER else []
-    return text, keyboard([(T.B_MESSAGE_USER, f'o:one:{uid}')] if can else [], chat, [(T.B_BACK, back)])
+    plan = [(T.B_PLAN_GIVE, f'o:give:{uid}', GREEN)] if box.READY and uid != OWNER else []
+    return text, keyboard([(T.B_MESSAGE_USER, f'o:one:{uid}')] if can else [], chat, plan, [(T.B_BACK, back)])
 
 
 async def owner_key(message, context, uid):
@@ -2544,6 +2547,8 @@ async def on_admin(update: Update, context: Context):
     elif page == 'dropyes':
         await db(store.drop_mails, int(value))
         await edit(message, *await inbox_screen())
+    elif page in ('give', 'giveask', 'giveyes', 'stop', 'stopyes', 'subs', 'order', 'orderno'):
+        await on_plan_admin(message, context.bot, page, value)
     elif page == 'mailbox':
         await edit(message, *mailbox_screen())
     elif page == 'mailset':
@@ -3033,13 +3038,20 @@ async def emails_screen(uid):
         return kind_screen('go:home')
     keys = [[(('🔴 ' if fresh else '') + f'{address_of(name)}  ({count})', f'e:box:{name}:0', GREEN if fresh else BLUE)]
             for name, count, fresh in rows]
-    return T.EMAILS.format(count=len(rows), limit=T.MAX_BOXES), keyboard(
-        *keys, [(T.B_EMAIL_NEW, 'e:new', GREEN)] if len(rows) < T.MAX_BOXES else [], [(T.B_BACK, 'go:home')])
+    limit, until = await box_limit(uid), await plan_until(uid)
+    return T.EMAILS.format(count=len(rows), limit='∞' if uid == OWNER else limit,
+                           plan=T.PLAN_LINE.format(until=day_of(until)) if until else ''), keyboard(
+        *keys, [(T.B_EMAIL_NEW, 'e:new', GREEN)] if len(rows) < limit else [],
+        [(T.B_PLAN_RENEW if until else T.B_PLAN.format(boxes=T.PLAN_BOXES), 'e:plan', None if until else BLUE)] if uid != OWNER else [],
+        [(T.B_BACK, 'go:home')])
 
 
 async def box_screen(uid, name, page=0):
     if await db(store.box_owner, name) != uid:
         return await emails_screen(uid)
+    if await paused(uid, name):
+        return T.EMAIL_PAUSED.format(address=address_of(name)), keyboard(
+            [(T.B_PLAN_RENEW, 'e:plan', GREEN)], [(T.B_EMAIL_DROP, f'e:drop:{name}', RED)], [(T.B_BACK, 'go:email', None)])
     count, start, rows = await db(store.letters, name, max(0, page) * LETTERS_PAGE, LETTERS_PAGE, default=(0, 0, []))
     keys = [[(('' if seen else '🔴 ') + (f'🔑 {code} · ' if code else '') + (subject or T.LETTER_NO_SUBJECT)[:40], f'e:read:{key}',
               None if seen else GREEN)] for key, _, subject, code, seen in rows]
@@ -3066,7 +3078,7 @@ async def make_email(message, context, text):
         return
     if await email_full(uid):
         context.user_data.pop('wait', None)
-        await step(message, T.EMAIL_LIMIT.format(limit=T.MAX_BOXES), keyboard([(T.B_BACK, 'go:email', None)]))
+        await step(message, *await limit_screen(uid))
         return
     if box.taken_by_us(name) or not await db(store.add_box, name, uid, default=False):
         await step(message, T.EMAIL_TAKEN, retry)
@@ -3079,9 +3091,129 @@ async def make_email(message, context, text):
 
 
 async def email_full(uid):
-    if uid == OWNER:
-        return False
-    return len(await db(store.boxes, uid, default=[])) >= T.MAX_BOXES or await db(store.boxes_today, uid, default=0) >= T.MAX_BOXES
+    limit = await box_limit(uid)
+    return len(await db(store.boxes, uid, default=[])) >= limit or await db(store.boxes_today, uid, default=0) >= limit
+
+
+async def limit_screen(uid):
+    return T.EMAIL_LIMIT.format(limit=await box_limit(uid)), keyboard(
+        [(T.B_PLAN.format(boxes=T.PLAN_BOXES), 'e:plan', GREEN)] if not await plan_until(uid) else [], [(T.B_BACK, 'go:email', None)])
+
+
+# ---------- الخطة المدفوعة ----------
+CAIRO = ZoneInfo('Africa/Cairo')
+
+
+def day_of(until):
+    return datetime.fromtimestamp(until, CAIRO).strftime('%Y-%m-%d %H:%M')
+
+
+async def plan_until(uid):
+    """وقت نهاية الخطة لو شغالة، وإلا 0."""
+    until = await db(store.plan, uid, default=0)
+    return until if until > time.time() else 0
+
+
+async def box_limit(uid):
+    return 10 ** 6 if uid == OWNER else T.PLAN_BOXES if await plan_until(uid) else T.MAX_BOXES
+
+
+async def paused(uid, name):
+    """الإيميلات الزيادة بعد ما الخطة تخلص. الأقدم هما اللي بيفضلوا شغالين."""
+    names = [row[0] for row in await db(store.boxes, uid, default=[])]
+    return name in names[await box_limit(uid):]
+
+
+def plan_rows(link):
+    rows = [[(T.B_PLAN_ROW.format(name=name, price=price), link.format(code), BLUE)] for code, (name, _, price) in T.PLANS.items()]
+    return rows
+
+
+async def plan_screen(uid):
+    until = await plan_until(uid)
+    return T.PLAN.format(boxes=T.PLAN_BOXES, free=T.MAX_BOXES, now=T.PLAN_NOW.format(until=day_of(until)) if until else ''), keyboard(
+        *plan_rows('e:pick:{}'), [(T.B_BACK, 'go:email', None)])
+
+
+async def send_order(message, user, bot, code):
+    """طلب العميل بيوصل للمالك، وهو اللي بيفعّل."""
+    name, _, price = T.PLANS[code]
+    back = keyboard([(T.B_BACK, 'go:email', None)])
+    if await db(store.order, user.id, default='') == code:
+        await edit(message, T.PLAN_WAIT, back)
+        return
+    chat = [(T.B_PM_OPEN, f'https://t.me/{user.username}', BLUE)] if user.username else []
+    try:
+        await bot.send_message(OWNER, T.ORDER_NEW.format(
+            name=html.escape(user.full_name), username=f'@{user.username}' if user.username else '', id=user.id, plan=name, price=price),
+            reply_markup=keyboard([(T.B_ORDER_OK, f'o:order:{user.id}:{code}', GREEN), (T.B_ORDER_NO, f'o:orderno:{user.id}:{code}', RED)], chat,
+                                  [(T.B_REPLY, f'o:reply:{user.id}', None)]))
+    except TelegramError as error:
+        log.warning("طلب خطة: %s", error)
+        await edit(message, T.CONTACT_OFF, back)
+        return
+    await db(store.add_order, user.id, code)
+    await edit(message, T.PLAN_SENT.format(name=name), back)
+    await save_backup(bot)
+
+
+async def turn_on(bot, uid, code):
+    """يفعّل أو يمدّد، ويبلّغ العميل."""
+    until = max(await plan_until(uid), int(time.time())) + T.PLANS[code][1] * 86400
+    short = until - time.time() < 2 * 86400          # خطة اليوم مش محتاجة تنبيه «قربت تخلص»
+    await asyncio.to_thread(store.set_plan, uid, until, 1 if short else 0)
+    await tell(bot, uid, T.PLAN_ON.format(boxes=T.PLAN_BOXES, until=day_of(until)), keyboard([(T.B_EMAIL, 'go:email', GREEN)]))
+    await save_backup(bot)
+    return until
+
+
+async def on_plan_admin(message, bot, page, value):
+    """المالك بس، الفحص في on_admin."""
+    if page == 'subs':
+        count, start, rows = await db(store.plans, int(time.time()), int(value or 0) * PAGE, PAGE, default=(0, 0, []))
+        await edit(message, T.SUBS.format(count=count), keyboard(
+            *[[(f'{(name or str(uid))[:24]}  ·  {day_of(until)[:10]}', f'o:give:{uid}', BLUE)] for uid, name, until in rows],
+            turn_keys(start // PAGE, count, PAGE, 'o:subs:{}'), [(T.B_BACK, 'o:home')]))
+        return
+    target, *rest = value.split(':')
+    uid, code = int(target), rest[0] if rest else ''
+    person = await db(store.person, uid) or {'id': uid, 'name': '', 'username': ''}
+    name, now = label(person), await plan_until(uid)
+    back = [(T.B_BACK, f'o:give:{uid}', None)]
+    if page in ('order', 'orderno'):
+        if code not in T.PLANS or not await db(store.take_order, uid, code, default=False):
+            await edit(message, T.ORDER_OLD)
+        elif page == 'order':
+            await edit(message, T.ORDER_DONE.format(name=name, until=day_of(await turn_on(bot, uid, code))))
+        else:
+            await tell(bot, uid, T.PLAN_NO)
+            await edit(message, T.ORDER_REFUSED.format(name=name))
+    elif page == 'giveask' and code in T.PLANS:
+        until = max(now, int(time.time())) + T.PLANS[code][1] * 86400
+        await edit(message, T.PLAN_GIVE_ASK.format(plan=T.PLANS[code][0], name=name, until=day_of(until)), keyboard(
+            [(T.B_PLAN_GIVE_YES, f'o:giveyes:{uid}:{code}:{now}', GREEN)], back))
+    elif page == 'giveyes' and code in T.PLANS and rest[1:] == [str(now)]:       # الوقت القديم في الزرار، فالدوسة التانية مش بتمدّد
+        await edit(message, T.ORDER_DONE.format(name=name, until=day_of(await turn_on(bot, uid, code))), keyboard(back))
+    elif page == 'stop':
+        await edit(message, T.PLAN_STOP_ASK.format(name=name), keyboard([(T.B_PLAN_STOP_YES, f'o:stopyes:{uid}', RED)], back))
+    else:
+        if page == 'stopyes':
+            await db(store.drop_plan, uid)
+            now = 0
+        await edit(message, T.PLAN_GIVE.format(name=name, now=T.PLAN_LINE.format(until=day_of(now)) if now else ''), keyboard(
+            *plan_rows(f'o:giveask:{uid}:{{}}'), [(T.B_PLAN_STOP, f'o:stop:{uid}', RED)] if now else [], [(T.B_BACK, 'o:subs:0', None)]))
+
+
+async def watch_plans(bot):
+    """ينبّه قبل النهاية بيوم، ولما تخلص. خطة اليوم بيتبلّغ صاحبها لما تخلص بس."""
+    while True:
+        now = int(time.time())
+        for uid, until, told in await db(store.plans_to_tell, now, now + 86400, default=[]):
+            over = until <= now
+            await db(store.told_plan, uid, 2 if over else 1)
+            await tell(bot, uid, T.PLAN_OVER.format(free=T.MAX_BOXES) if over else T.PLAN_SOON.format(until=day_of(until)),
+                       keyboard([(T.B_PLAN_RENEW, 'e:plan', GREEN)]))
+        await asyncio.sleep(300)
 
 
 async def on_email(update: Update, context: Context):
@@ -3096,8 +3228,16 @@ async def on_email(update: Update, context: Context):
         return
     if not box.READY:
         await edit(message, T.EMAIL_OFF, home_key())
+    elif page == 'plan' or page in ('pick', 'order') and value not in T.PLANS:
+        await edit(message, *await plan_screen(uid))
+    elif page == 'pick':
+        name, _, price = T.PLANS[value]
+        await edit(message, T.PLAN_ASK.format(name=name, boxes=T.PLAN_BOXES, price=price), keyboard(
+            [(T.B_PLAN_SEND, f'e:order:{value}', GREEN)], [(T.B_BACK, 'e:plan', None)]))
+    elif page == 'order':
+        await send_order(message, query.from_user, context.bot, value)
     elif page in ('new', 'type') and await email_full(uid):
-        await edit(message, T.EMAIL_LIMIT.format(limit=T.MAX_BOXES), keyboard([(T.B_BACK, 'go:email', None)]))
+        await edit(message, *await limit_screen(uid))
     elif page == 'new':
         await edit(message, *kind_screen())
     elif page == 'type':
@@ -3109,6 +3249,9 @@ async def on_email(update: Update, context: Context):
         await edit(message, *await box_screen(uid, name, int(number or 0)))
     elif page == 'read':
         row = await db(store.letter, value, uid)
+        if row and await paused(uid, row[0]):
+            await edit(message, *await box_screen(uid, row[0]))
+            return
         await edit(message, *(letter_screen(*row[:6]) if row else (T.LETTER_GONE, keyboard([(T.B_BACK, 'go:email', None)]))))
     elif page == 'drop' and await db(store.box_owner, value) == uid:
         await edit(message, T.EMAIL_DROP_ASK.format(address=address_of(value)), keyboard(
@@ -3129,7 +3272,7 @@ async def deliver(bot, mark, raw):
     for name in names:
         uid = await asyncio.to_thread(store.box_owner, name)
         key = hashlib.sha256(f'{mark}:{name}'.encode()).hexdigest()[:20]
-        if uid is None or not await asyncio.to_thread(store.add_letter, key, name, *letter.values()):
+        if uid is None or not await asyncio.to_thread(store.add_letter, key, name, *letter.values()) or await paused(uid, name):
             continue
         try:
             text, markup = letter_screen(name, *letter.values(), fresh=True)
@@ -3211,7 +3354,7 @@ async def set_menu(app):
         await app.bot.do_api_request('setMySettings', api_kwargs={'can_connect_to_business': True})
     except TelegramError as error:
         log.warning("تفعيل التوصيل بالخاص: %s", error)
-    for work in (sweep(), keep_saving(app.bot), close_idle(app.bot), stay_awake(), watch_mail(app.bot)):
+    for work in (sweep(), keep_saving(app.bot), close_idle(app.bot), stay_awake(), watch_mail(app.bot), watch_plans(app.bot)):
         tasks.add(asyncio.create_task(work))
     try:          # اللي بيظهر في الشات قبل Start. الصورة نفسها بتتحط من BotFather
         if (await app.bot.get_my_description()).description != T.BEFORE_START:

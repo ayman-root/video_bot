@@ -29,6 +29,8 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS groups_ (id BIGINT PRIMARY KEY, uid BIGINT NOT NULL, title TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS guards (uid BIGINT PRIMARY KEY, link TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)",
     "CREATE TABLE IF NOT EXISTS friends (uid BIGINT NOT NULL, peer BIGINT NOT NULL, PRIMARY KEY (uid, peer))",
+    "CREATE TABLE IF NOT EXISTS plans (uid BIGINT PRIMARY KEY, until BIGINT NOT NULL, told INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS orders (uid BIGINT PRIMARY KEY, plan TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS visitors (uid BIGINT PRIMARY KEY, by_uid BIGINT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
 )
@@ -257,6 +259,44 @@ class Store:
 
     def visitors(self, uid):
         return self.run("SELECT COUNT(*) FROM visitors WHERE by_uid = ?", uid)[0][0]
+
+    # ---------- الخطة المدفوعة ----------
+    def plan(self, uid):
+        """وقت نهاية الاشتراك، أو 0."""
+        rows = self.run("SELECT until FROM plans WHERE uid = ?", uid)
+        return rows[0][0] if rows else 0
+
+    def set_plan(self, uid, until, told=0):
+        self.run("INSERT INTO plans (uid, until, told) VALUES (?, ?, ?) ON CONFLICT (uid) DO UPDATE SET until = excluded.until, told = excluded.told",
+                 uid, until, told)
+
+    def drop_plan(self, uid):
+        self.run("DELETE FROM plans WHERE uid = ?", uid)
+
+    def plans(self, now, start, count):
+        """المشتركين دلوقتي، الأقرب انتهاء الأول."""
+        size = self.run("SELECT COUNT(*) FROM plans WHERE until > ?", now)[0][0]
+        start = max(0, min(start, (size - 1) // count * count))
+        return size, start, self.run("SELECT p.uid, COALESCE(u.name, ''), p.until FROM plans p LEFT JOIN users u ON u.id = p.uid"
+                                     " WHERE p.until > ? ORDER BY p.until, p.uid LIMIT ? OFFSET ?", now, count, start)
+
+    def plans_to_tell(self, now, soon):
+        """[(uid, until, told)]: اللي قرب يخلص أو خلص ولسه ما اتبلّغش. told: 1 اتقاله قرب، و2 اتقاله خلص."""
+        return self.run("SELECT uid, until, told FROM plans WHERE (until <= ? AND told < 2) OR (until <= ? AND told < 1)", now, soon)
+
+    def told_plan(self, uid, told):
+        self.run("UPDATE plans SET told = ? WHERE uid = ?", told, uid)
+
+    def add_order(self, uid, plan):
+        self.run("INSERT INTO orders (uid, plan) VALUES (?, ?) ON CONFLICT (uid) DO UPDATE SET plan = excluded.plan", uid, plan)
+
+    def order(self, uid):
+        rows = self.run("SELECT plan FROM orders WHERE uid = ?", uid)
+        return rows[0][0] if rows else ''
+
+    def take_order(self, uid, plan):
+        """True مرة واحدة بس، عشان الدوسة التانية ما تفعّلش مرتين."""
+        return bool(self.run("DELETE FROM orders WHERE uid = ? AND plan = ? RETURNING uid", uid, plan))
 
     # ---------- حماية الجروبات والخاص ----------
     def add_group(self, chat_id, uid, title):
