@@ -268,8 +268,7 @@ async def home_screen(uid):
         [(T.K_PANEL, 'o:home', RED)] if OWNER and uid == OWNER else [],
         [(T.B_DOWNLOAD, 'go:dl')], *sections(),
         [(T.B_PHONE, 'go:phone'), (T.B_QR, 'go:qr')], [(T.B_CALC, 'go:calc'), (T.B_GUIDE, 'go:guide')],
-        ([(T.B_EMAIL, 'go:email', GREEN)] + ([(T.B_MY_PLAN, 'e:me', BLUE)] if box.READY and uid != OWNER else []))
-        if box.READY or OWNER and uid == OWNER else [],
+        [(T.B_EMAIL, 'go:email', GREEN)] if box.READY or OWNER and uid == OWNER else [],
         [(T.B_INVITE, 'go:invite', GREEN)] if await invites_on() else [],
         [(T.B_CHANNELS, 'go:channels', BLUE)],
         [(T.B_SHARE, 'go:share', None), (T.B_CONTACT, 'go:contact', None)],
