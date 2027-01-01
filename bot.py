@@ -262,6 +262,7 @@ async def in_thread(job, work, status=None, part=''):
 async def home_screen(uid):
     state = await db(store.state, uid, default=ON)
     return T.HOME, keyboard(
+        [(T.K_PANEL, 'o:home', RED)] if OWNER and uid == OWNER else [],
         [(T.B_DOWNLOAD, 'go:dl')], *sections(),
         [(T.B_PHONE, 'go:phone'), (T.B_QR, 'go:qr')], [(T.B_CALC, 'go:calc'), (T.B_GUIDE, 'go:guide')],
         [(T.B_EMAIL, 'go:email', GREEN)] if box.READY else [],
@@ -377,7 +378,19 @@ async def blocked_by(bot, uid):
 
 # ---------- الأوامر ----------
 guides = {}
-greeted = set()      # المالك بيتبعتله زراير التحكم مرة واحدة مع كل تشغيل
+greeted = set()      # اللوحة القديمة بتتشال من عند المالك مرة واحدة مع كل تشغيل
+
+
+async def hide_keys(bot):
+    """يشيل اللوحة اللي كانت تحت الشاشة. كل الزراير بقت جوه الشات."""
+    if OWNER in greeted:
+        return
+    try:
+        note = await bot.send_message(OWNER, T.KEYS_GONE, reply_markup=ReplyKeyboardRemove(), disable_notification=True)
+        greeted.add(OWNER)
+        await remove(note)
+    except TelegramError as error:
+        log.warning("شيل اللوحة: %s", error)
 
 
 async def start(update: Update, context: Context):
@@ -387,9 +400,8 @@ async def start(update: Update, context: Context):
     context.user_data.clear()
     await lock_vault(bot, uid)
     await db(store.seen, uid)
-    if OWNER and uid == OWNER and uid not in greeted:
-        greeted.add(uid)
-        await update.message.reply_text(T.OWNER_HELLO, reply_markup=owner_keys())
+    if OWNER and uid == OWNER:
+        await hide_keys(bot)
     if from_chat and OWNER and uid != OWNER:
         await back_to_chat(bot, uid)
         return
@@ -1199,7 +1211,7 @@ reset_tries, reset_codes = {}, {}
 
 
 def owner_or_no_keys(uid):
-    return owner_keys() if uid == OWNER else ReplyKeyboardRemove()
+    return ReplyKeyboardRemove()
 
 
 async def ask_number(bot, uid, context):
@@ -2052,7 +2064,8 @@ async def admin_screen(bot):
         [(T.B_FORCE_ON, 'o:force', GREEN) if force else (T.B_FORCE_OFF, 'o:force', RED)],
         [(T.B_PM_ON, 'o:pm', GREEN) if personal_on else (T.B_PM_OFF, 'o:pm', RED)],
         [(T.B_DEL_ON, 'o:pmdel', GREEN) if await db(store.get, 'pm_delete', '1', default='') == '1' else
-         (T.B_DEL_OFF, 'o:pmdel', RED)] if personal_on else [])
+         (T.B_DEL_OFF, 'o:pmdel', RED)] if personal_on else [],
+        [(T.K_HOME, 'go:home', GREEN)])
 
 
 MAILS_PAGE, MAIL_SHORT = 6, 400
@@ -2193,13 +2206,8 @@ async def user_screen(uid, back='0:all'):
     return text, keyboard([(T.B_MESSAGE_USER, f'o:one:{uid}')] if can else [], chat, [(T.B_BACK, back)])
 
 
-def owner_keys():
-    return ReplyKeyboardMarkup(
-        [[KeyboardButton(T.K_SEND, style=GREEN), KeyboardButton(T.K_USERS, style=BLUE)], [KeyboardButton(T.K_INBOX, style=BLUE)], [KeyboardButton(T.K_HOME, style=GREEN), KeyboardButton(T.K_PANEL, style=RED)]], resize_keyboard=True, is_persistent=True)
-
-
 async def owner_key(message, context, uid):
-    """الزراير الثابتة، ومعاها زراير النسخة القديمة اللي لسه ظاهرة عند المستخدمين."""
+    """زراير اللوحة القديمة اللي ممكن تكون لسه ظاهرة: بتشتغل مرة وبتختفي."""
     text = message.text.strip()
     old = {'إرسال رسالة': T.K_SEND, 'عدد المستخدمين': T.K_USERS, 'لوحة التحكم': T.K_PANEL, '📢 إرسال للجميع': T.K_SEND, '📊 عدد المستخدمين': T.K_USERS, '⬇️ تحميل فيديو (عادي)': 'home',
            '⬇ تحميل فيديو (عادي)': 'home'}
@@ -2208,8 +2216,8 @@ async def owner_key(message, context, uid):
         return False
     if OWNER and uid == OWNER:
         context.user_data.pop('wait', None)
-        if text in old:
-            await message.reply_text(T.OWNER_HELLO, reply_markup=owner_keys())
+        greeted.discard(OWNER)
+        await hide_keys(context.bot)
         await remove(message)
         if key == T.K_SEND:
             screen = send_screen()
@@ -2239,9 +2247,7 @@ async def admin(update: Update, context: Context):
         await update.message.reply_text(T.OWNER_MISSING.format(id=update.effective_user.id))
     elif update.effective_user.id == OWNER:
         context.user_data.pop('wait', None)
-        if OWNER not in greeted:
-            greeted.add(OWNER)
-            await update.message.reply_text(T.OWNER_HELLO, reply_markup=owner_keys())
+        await hide_keys(context.bot)
         await panel(context.bot, OWNER, *await admin_screen(context.bot), fresh=True)
 
 
