@@ -499,6 +499,9 @@ async def on_text(update: Update, context: Context):
     if wait and wait[0] in ('calc', 'pin', 'reset', 'code', 'word', 'newword') and not re.search(r'https?://', text):
         await on_calc(message, context, wait, text)
         return
+    if wait and wait[0] in ('mailuser', 'mailpass') and uid == OWNER and message.text:
+        await read_mailbox(message, context, wait, text)
+        return
     if wait and wait[0] == 'send' and uid == OWNER:
         await confirm_send(message, context, wait[1])
         return
@@ -2215,9 +2218,7 @@ async def admin_screen(bot):
     if force and not await can_check(bot):
         warning += T.ADMIN_NOT_IN_CHANNEL.format(channel=T.CHANNEL)
     personal_on = await db(store.get, 'pm', '1', default='') == '1' and await db(store.get, 'pm_link', default='')
-    if not box.READY:
-        warning += T.ADMIN_MAIL_SETUP
-    elif mail_state['error']:
+    if box.READY and mail_state['error']:
         warning += T.ADMIN_MAIL_ERROR.format(error=html.escape(mail_state['error']))
     channels = (await db(store.all_channels, 0, 1, default=(0, 0, [])))[0]
     people, paid, asked = await db(store.invite_totals, default=([], 0, 0))
@@ -2228,6 +2229,7 @@ async def admin_screen(bot):
         [(T.B_USERS.format(count=numbers['users']), 'o:count', BLUE)],
         [((T.B_INBOX_NEW if new_mails else T.B_INBOX).format(count=mails, new=new_mails), 'o:inbox:0', GREEN if new_mails else BLUE)],
         [(T.B_ALL_CHANNELS.format(count=channels), 'o:channels:0', BLUE)] if channels else [],
+        [(T.B_ADMIN_MAILBOX, 'o:mailbox', BLUE if box.READY else GREEN)],
         [(T.B_SEND, 'o:send', GREEN), (T.B_REFRESH, 'o:home', BLUE)],
         [(T.B_INV_ON, 'o:invites', GREEN) if await invites_on() else (T.B_INV_OFF, 'o:invites', RED)],
         [(T.B_FORCE_ON, 'o:force', GREEN) if force else (T.B_FORCE_OFF, 'o:force', RED)],
@@ -2541,6 +2543,11 @@ async def on_admin(update: Update, context: Context):
     elif page == 'dropyes':
         await db(store.drop_mails, int(value))
         await edit(message, *await inbox_screen())
+    elif page == 'mailbox':
+        await edit(message, *mailbox_screen())
+    elif page == 'mailset':
+        context.user_data['wait'] = ('mailuser',)
+        await edit(message, T.MAILBOX_ASK, keyboard([(T.B_BACK, 'o:mailbox', None)]))
     elif page == 'channels':
         await edit(message, *await all_channels_screen(int(value or 0)))
     elif page == 'chdrop':
@@ -2953,7 +2960,7 @@ async def all_channels_screen(page=0):
 
 
 # ---------- الإيميلات ----------
-mail_state = {'error': ''}
+mail_state = {'error': '', 'version': 0}
 LETTERS_PAGE = 6
 
 
@@ -2965,13 +2972,61 @@ def copy_key(text, value):
     return InlineKeyboardButton(text, copy_text=CopyTextButton(value), style=GREEN)
 
 
+def mailbox_screen():
+    if not box.READY:
+        return T.EMAIL_SETUP, home_key([(T.B_MAILBOX, 'o:mailset', GREEN)])
+    state = html.escape(mail_state['error']) if mail_state['error'] else T.MAILBOX_OK
+    return T.MAILBOX_NOW.format(user=html.escape(box.USER), state=state), keyboard([(T.B_MAILBOX_CHANGE, 'o:mailset', BLUE)], [(T.B_BACK, 'o:home')])
+
+
+async def read_mailbox(message, context, wait, text):
+    """المالك بيوصّل الصندوق: الإيميل، وبعده الباسورد. الباسورد بيتمسح من الشات ومش بيتكتب في أي سجل."""
+    back = keyboard([(T.B_BACK, 'o:mailbox', None)])
+    if wait[0] == 'mailuser':
+        user = text.strip().lower()
+        if not re.fullmatch(r'[a-z0-9._+-]+@[a-z0-9-]+(\.[a-z0-9-]+)+', user):
+            await step(message, T.MAILBOX_BAD, back)
+            return
+        context.user_data['wait'] = ('mailpass', user)
+        await step(message, T.MAILBOX_PASSWORD.format(user=user), back)
+        return
+    user, password = wait[1], text.strip()
+    await step(message, T.MAILBOX_TRY)
+    mailbox = box.Mailbox(user, password)
+    try:
+        await asyncio.to_thread(mailbox.connect)
+    except box.imaplib.IMAP4.error:
+        await panel(context.bot, OWNER, T.MAILBOX_WRONG.format(user=user), back)
+        return
+    except Exception as error:
+        log.warning("توصيل الصندوق: %s", type(error).__name__)
+        await panel(context.bot, OWNER, T.MAILBOX_DOWN, back)
+        return
+    await asyncio.to_thread(mailbox.close)
+    context.user_data.pop('wait', None)
+    await asyncio.to_thread(store.put, 'mailbox', vault.lock_text('mailbox', json.dumps([user, password])))
+    if user != box.USER:
+        await asyncio.to_thread(store.put, 'mail_marks', '{}')
+    box.setup(user, password)
+    mail_state.update(error='', version=mail_state['version'] + 1)
+    await panel(context.bot, OWNER, T.MAILBOX_DONE.format(user=user, domain=box.DOMAIN), home_key([(T.B_EMAIL, 'go:email', GREEN)]))
+    await save_backup(context.bot)
+
+
+async def load_mailbox():
+    locked = await db(store.get, 'mailbox', default='')
+    found = vault.open_text('mailbox', locked) if locked else None
+    if found:
+        box.setup(*json.loads(found))
+
+
 def kind_screen(back='go:email'):
     return T.EMAIL_KIND, keyboard([(f'@{box.DOMAIN}', 'e:type', GREEN)], [(T.B_BACK, back, None)])
 
 
 async def emails_screen(uid):
     if not box.READY:
-        return T.EMAIL_SETUP if uid == OWNER else T.EMAIL_OFF, home_key()
+        return mailbox_screen() if uid == OWNER else (T.EMAIL_OFF, home_key())
     rows = await db(store.boxes, uid, default=[])
     if not rows:
         return kind_screen('go:home')
@@ -3087,8 +3142,15 @@ async def check_mail(bot, mailbox):
 
 
 async def watch_mail(bot):
-    mailbox = box.Mailbox()
+    mailbox, version = None, None
     while True:
+        if version != mail_state['version']:          # صندوق جديد اتوصل
+            if mailbox:
+                await asyncio.to_thread(mailbox.close)
+            mailbox, version = box.Mailbox(), mail_state['version']
+        if not box.READY:
+            await asyncio.sleep(5)
+            continue
         try:
             await check_mail(bot, mailbox)
             mail_state['error'] = ''
@@ -3096,7 +3158,9 @@ async def watch_mail(bot):
         except Exception as error:
             mail_state['error'] = f'{type(error).__name__}: {error}'[:150]
             log.warning("صندوق الإيميلات: %s", mail_state['error'])
-            await asyncio.sleep(60)
+            for _ in range(12):
+                if version == mail_state['version']:
+                    await asyncio.sleep(5)
 
 
 # ---------- التشغيل ----------
@@ -3129,11 +3193,12 @@ async def stay_awake():
 async def set_menu(app):
     share['bot'] = app.bot.username
     await load_backup(app.bot)
+    await load_mailbox()
     try:
         await app.bot.do_api_request('setMySettings', api_kwargs={'can_connect_to_business': True})
     except TelegramError as error:
         log.warning("تفعيل التوصيل بالخاص: %s", error)
-    for work in (sweep(), keep_saving(app.bot), close_idle(app.bot), stay_awake(), *([watch_mail(app.bot)] if box.READY else [])):
+    for work in (sweep(), keep_saving(app.bot), close_idle(app.bot), stay_awake(), watch_mail(app.bot)):
         tasks.add(asyncio.create_task(work))
     try:          # اللي بيظهر في الشات قبل Start. الصورة نفسها بتتحط من BotFather
         if (await app.bot.get_my_description()).description != T.BEFORE_START:

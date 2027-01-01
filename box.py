@@ -1,6 +1,6 @@
 """إيميلات المستخدمين: كل إيميلات الدومين بتوصل لصندوق واحد (Catch-all)، والبوت يقرا منه ويوزّع.
 
-الإعدادات في Render > Environment:
+المالك بيوصّل الصندوق من البوت نفسه. أو من Render > Environment:
 MAIL_USER       الصندوق اللي بيستقبل كل حاجة، زي inbox@example.com
 MAIL_PASSWORD   الباسورد بتاعه
 MAIL_HOST       اختياري، والأساسي Hostinger
@@ -19,7 +19,17 @@ PASSWORD = os.environ.get('MAIL_PASSWORD', '').strip()
 HOST = os.environ.get('MAIL_HOST', '').strip() or 'imap.hostinger.com'
 DOMAIN = USER.partition('@')[2]
 READY = bool(DOMAIN and PASSWORD)
+
 MAX_BYTES, MAX_BODY = 400_000, 3000
+
+
+def setup(user, password):
+    """يغيّر الصندوق من غير إعادة تشغيل."""
+    global USER, PASSWORD, DOMAIN, READY
+    USER, PASSWORD = user.strip().lower(), password.strip()
+    DOMAIN = USER.partition('@')[2]
+    READY = bool(DOMAIN and PASSWORD)
+
 
 NAME = re.compile(r'[a-z0-9](?:[a-z0-9]|[._-](?=[a-z0-9])){2,29}')
 # أسامي بتتحكم في الدومين أو بتخلي الناس تفتكرها الإدارة
@@ -135,12 +145,12 @@ def read(raw):
 # ---------- الصندوق ----------
 class Mailbox:
     """بيقرا الجديد بس، ومن غير ما يمسح أو يعلّم على حاجة في الصندوق."""
-    def __init__(self):
-        self.con, self.folders = None, []
+    def __init__(self, user='', password=''):
+        self.con, self.folders, self.login = None, [], (user or USER, password or PASSWORD)
 
     def connect(self):
         con = imaplib.IMAP4_SSL(HOST, timeout=30)
-        con.login(USER, PASSWORD)
+        con.login(*self.login)
         self.con, self.folders = con, ['INBOX']
         for line in con.list()[1]:
             found = re.match(rb'\(([^)]*)\) (?:"[^"]*"|NIL) "?([^"]+)"?$', line) if isinstance(line, bytes) else None

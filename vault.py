@@ -56,6 +56,20 @@ def use_spare(uid, spare):
         return None
 
 
+def lock_text(purpose, text):
+    """نص مقفول بسر السيرفر، زي باسورد صندوق الإيميلات."""
+    nonce = os.urandom(12)
+    return (nonce + AESGCM(_server(purpose, 0)).encrypt(nonce, text.encode(), purpose.encode())).hex()
+
+
+def open_text(purpose, locked):
+    raw = bytes.fromhex(locked)
+    try:
+        return AESGCM(_server(purpose, 0)).decrypt(raw[:12], raw[12:], purpose.encode()).decode()
+    except InvalidTag:
+        return None
+
+
 def phone_mark(uid, number):
     """بصمة الرقم، عشان نقارن بيها من غير ما نحفظ الرقم نفسه."""
     return hmac.new(_server('phone', uid), number.encode(), hashlib.sha256).hexdigest()
