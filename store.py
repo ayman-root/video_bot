@@ -30,7 +30,8 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS guards (uid BIGINT PRIMARY KEY, link TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)",
     "CREATE TABLE IF NOT EXISTS friends (uid BIGINT NOT NULL, peer BIGINT NOT NULL, PRIMARY KEY (uid, peer))",
     "CREATE TABLE IF NOT EXISTS plans (uid BIGINT PRIMARY KEY, until BIGINT NOT NULL, told INTEGER NOT NULL DEFAULT 0)",
-    "CREATE TABLE IF NOT EXISTS orders (uid BIGINT PRIMARY KEY, plan TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS payments (id TEXT PRIMARY KEY, charge TEXT NOT NULL, uid BIGINT NOT NULL, plan TEXT NOT NULL,"
+    " stars INTEGER NOT NULL, day TEXT NOT NULL, back INTEGER NOT NULL DEFAULT 0, sub INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS visitors (uid BIGINT PRIMARY KEY, by_uid BIGINT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
 )
@@ -287,16 +288,22 @@ class Store:
     def told_plan(self, uid, told):
         self.run("UPDATE plans SET told = ? WHERE uid = ?", told, uid)
 
-    def add_order(self, uid, plan):
-        self.run("INSERT INTO orders (uid, plan) VALUES (?, ?) ON CONFLICT (uid) DO UPDATE SET plan = excluded.plan", uid, plan)
+    def add_payment(self, key, charge, uid, plan, stars, sub=0):
+        """True لو الدفعة جديدة، عشان نفس الدفعة ما تتحسبش مرتين."""
+        return bool(self.run("INSERT INTO payments (id, charge, uid, plan, stars, day, sub) VALUES (?, ?, ?, ?, ?, ?, ?)"
+                             " ON CONFLICT (id) DO NOTHING RETURNING id", key, charge, uid, plan, stars, today(), sub))
 
-    def order(self, uid):
-        rows = self.run("SELECT plan FROM orders WHERE uid = ?", uid)
-        return rows[0][0] if rows else ''
+    def payment(self, key):
+        """(رقم الدفعة, صاحبها, الخطة, النجوم, اترجعت, اشتراك شهري)."""
+        rows = self.run("SELECT charge, uid, plan, stars, back, sub FROM payments WHERE id = ?", key)
+        return rows[0] if rows else None
 
-    def take_order(self, uid, plan):
-        """True مرة واحدة بس، عشان الدوسة التانية ما تفعّلش مرتين."""
-        return bool(self.run("DELETE FROM orders WHERE uid = ? AND plan = ? RETURNING uid", uid, plan))
+    def paid_back(self, key):
+        self.run("UPDATE payments SET back = 1 WHERE id = ?", key)
+
+    def stars(self):
+        """(عدد الدفعات, مجموع النجوم) من غير اللي اترجع."""
+        return tuple(int(n) for n in self.run("SELECT COUNT(*), COALESCE(SUM(stars), 0) FROM payments WHERE back = 0")[0])
 
     # ---------- حماية الجروبات والخاص ----------
     def add_group(self, chat_id, uid, title):

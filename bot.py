@@ -32,7 +32,7 @@ import segno
 from flask import Flask, Response, request
 from telegram import (BotCommand, BotCommandScopeChat, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaDocument,
                       InputMediaPhoto,
-                      KeyboardButton, LinkPreviewOptions, ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyParameters, Update)
+                      KeyboardButton, LabeledPrice, LinkPreviewOptions, ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyParameters, Update)
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, ContextTypes, Defaults,
@@ -2179,7 +2179,7 @@ async def track(update: Update, context: Context):
     if not (update.message or query):
         return
     if query and chat.type == 'private' and query.message and query.message.text and not (query.data or '').startswith(
-            ('go:mute', 'go:contact_new', 'o:reply', 'v:del', 'i:paid', 'i:no', 'o:hide', 'e:open', 'o:order')):
+            ('go:mute', 'go:contact_new', 'o:reply', 'v:del', 'i:paid', 'i:no', 'o:hide', 'e:open', 'o:refund')):
         old = panels.get(user.id)
         panels[user.id] = query.message
         if old and old.message_id != query.message.message_id:
@@ -2547,7 +2547,9 @@ async def on_admin(update: Update, context: Context):
     elif page == 'dropyes':
         await db(store.drop_mails, int(value))
         await edit(message, *await inbox_screen())
-    elif page in ('give', 'giveask', 'giveyes', 'stop', 'stopyes', 'subs', 'order', 'orderno'):
+    elif page in ('refund', 'refundyes'):
+        await refund(message, context.bot, page, value)
+    elif page in ('give', 'giveask', 'giveyes', 'stop', 'stopyes', 'subs'):
         await on_plan_admin(message, context.bot, page, value)
     elif page == 'mailbox':
         await edit(message, *mailbox_screen())
@@ -3135,34 +3137,128 @@ async def plan_screen(uid):
         *plan_rows('e:pick:{}'), [(T.B_BACK, 'go:email', None)])
 
 
-async def send_order(message, user, bot, code):
-    """طلب العميل بيوصل للمالك، وهو اللي بيفعّل."""
-    name, _, price = T.PLANS[code]
-    back = keyboard([(T.B_BACK, 'go:email', None)])
-    if await db(store.order, user.id, default='') == code:
-        await edit(message, T.PLAN_WAIT, back)
-        return
-    chat = [(T.B_PM_OPEN, f'https://t.me/{user.username}', BLUE)] if user.username else []
+MONTH = 30 * 86400          # تليجرام بيسمح بالتجديد التلقائي كل 30 يوم بس
+
+
+async def pay_screen(bot, uid, code):
+    """لينكات الدفع بالنجوم. التفعيل بيحصل لما تليجرام يأكد الدفع."""
+    name, days, price = T.PLANS[code]
+    back, monthly = [(T.B_BACK, 'e:plan', None)], days * 86400 == MONTH
+
+    async def link(**extra):
+        return await bot.create_invoice_link(title=T.PAY_TITLE.format(name=name), description=T.PAY_NOTE.format(boxes=T.PLAN_BOXES, name=name),
+                                             payload=f'plan:{code}', provider_token='', currency='XTR', prices=[LabeledPrice(name, price)], **extra)
     try:
-        await bot.send_message(OWNER, T.ORDER_NEW.format(
-            name=html.escape(user.full_name), username=f'@{user.username}' if user.username else '', id=user.id, plan=name, price=price),
-            reply_markup=keyboard([(T.B_ORDER_OK, f'o:order:{user.id}:{code}', GREEN), (T.B_ORDER_NO, f'o:orderno:{user.id}:{code}', RED)], chat,
-                                  [(T.B_REPLY, f'o:reply:{user.id}', None)]))
+        rows = [[(T.B_PLAN_PAY.format(price=price), await link(), GREEN)]]
+        if monthly:
+            rows.append([(T.B_PLAN_AUTO.format(price=price), await link(subscription_period=MONTH), BLUE)])
     except TelegramError as error:
-        log.warning("طلب خطة: %s", error)
-        await edit(message, T.CONTACT_OFF, back)
+        log.warning("لينك الدفع: %s", error)
+        return T.PAY_DOWN, keyboard(back)
+    return T.PLAN_ASK.format(name=name, boxes=T.PLAN_BOXES, price=price) + (T.PLAN_AUTO.format(price=price) if monthly else ''), keyboard(*rows, back)
+
+
+async def credit(bot, user, code, charge, stars, kind=0):
+    """يفعّل أو يجدّد بعد دفعة مؤكدة من تليجرام، ونفس الدفعة ما بتتحسبش مرتين. kind: 0 مرة واحدة، 1 أول اشتراك، 2 تجديد تلقائي."""
+    key = hashlib.sha256(charge.encode()).hexdigest()[:20]
+    if code not in T.PLANS or not await asyncio.to_thread(store.add_payment, key, charge, user.id, code, stars, int(kind > 0)):
         return
-    await db(store.add_order, user.id, code)
-    await edit(message, T.PLAN_SENT.format(name=name), back)
+    until = await turn_on(bot, user.id, code, kind)
+    await tell(bot, OWNER, T.PAID_NEW.format(
+        kind=T.PAID_KINDS[kind], name=html.escape(user.full_name), username=f'@{user.username}' if user.username else '', id=user.id,
+        plan=T.PLANS[code][0], price=stars, until=day_of(until)),
+        keyboard([(T.B_PM_OPEN, f'https://t.me/{user.username}', BLUE)] if user.username else [], [(T.B_REFUND, f'o:refund:{key}', None)]))
+
+
+async def check_stars(bot):
+    """يراجع سجل النجوم عند تليجرام: أي دفعة وصلت وخطتها ما اتفعّلتش (السيرفر وقف مثلًا) بتتفعّل."""
+    place = int(await asyncio.to_thread(store.get, 'star_place') or 0)
+    while True:
+        rows = (await bot.get_star_transactions(offset=place, limit=100)).transactions
+        returned = {row.id for row in rows if row.receiver}
+        for row in rows:
+            if time.time() - row.date.timestamp() < 120:          # لسه واصلة، الرسالة العادية هتفعّلها
+                return
+            payload = getattr(row.source, 'invoice_payload', None) or ''
+            if payload.startswith('plan:') and row.id not in returned:
+                await credit(bot, row.source.user, payload.removeprefix('plan:'), row.id, row.amount, 1 if row.source.subscription_period else 0)
+            place += 1
+            await asyncio.to_thread(store.put, 'star_place', str(place))
+        if len(rows) < 100:
+            return
+
+
+async def watch_stars(bot):
+    while True:
+        try:
+            if box.READY:
+                await check_stars(bot)
+        except Exception as error:
+            log.warning("مراجعة النجوم: %s: %s", type(error).__name__, str(error)[:200])
+        await asyncio.sleep(300)
+
+
+async def pay(update: Update, context: Context):
+    """الدفع قبل أي فحص تاني، عشان اللي دفع ياخد خطته مهما حصل."""
+    ask, message = update.pre_checkout_query, update.message
+    if ask:
+        code = ask.invoice_payload.removeprefix('plan:')
+        good = code in T.PLANS and ask.currency == 'XTR' and ask.total_amount == T.PLANS[code][2] and box.READY
+        await ask.answer(ok=good, error_message=None if good else T.PAY_BAD)
+        raise ApplicationHandlerStop
+    paid = message and message.successful_payment
+    if not paid:
+        return
+    kind = 1 if paid.is_first_recurring else 2 if paid.is_recurring else 0
+    await credit(context.bot, message.from_user, paid.invoice_payload.removeprefix('plan:'), paid.telegram_payment_charge_id, paid.total_amount, kind)
+    raise ApplicationHandlerStop
+
+
+async def pay_support(update: Update, context: Context):
+    context.user_data['wait'] = ('contact',)
+    await step(update.message, T.PAY_SUPPORT, home_key())
+
+
+async def refund(message, bot, page, key):
+    """المالك بيرجّع نجوم دفعة، ومدتها بتتخصم من الاشتراك."""
+    row = await db(store.payment, key)
+    if not row or row[4]:
+        await edit(message, T.REFUND_FAIL)
+        return
+    charge, uid, code, stars, _, sub = row
+    person = await db(store.person, uid) or {'id': uid, 'name': '', 'username': ''}
+    plan, days = (T.PLANS[code][0], T.PLANS[code][1]) if code in T.PLANS else (code, 0)
+    if page == 'refund':
+        await edit(message, T.REFUND_ASK.format(price=stars, name=label(person), plan=plan), keyboard([(T.B_REFUND_YES, f'o:refundyes:{key}', RED)], [(T.B_MAIL_HIDE, 'o:hide', None)]))
+        return
+    try:
+        await bot.refund_star_payment(uid, charge)
+        if sub:          # عشان ما يتخصمش منه تاني
+            try:
+                await bot.edit_user_star_subscription(uid, charge, True)
+            except TelegramError as error:
+                log.warning("وقف الاشتراك: %s", error)
+    except TelegramError as error:
+        log.warning("رجوع النجوم: %s", error)
+        await edit(message, T.REFUND_FAIL)
+        return
+    await asyncio.to_thread(store.paid_back, key)
+    until = await db(store.plan, uid, default=0)
+    if until:
+        await asyncio.to_thread(store.set_plan, uid, max(until - days * 86400, int(time.time())), 2 if until - days * 86400 <= time.time() else 0)
+    await tell(bot, uid, T.REFUND_TOLD.format(price=stars, plan=plan))
+    await edit(message, T.REFUND_DONE.format(price=stars, name=label(person)))
     await save_backup(bot)
 
 
-async def turn_on(bot, uid, code):
+async def turn_on(bot, uid, code, kind=0):
     """يفعّل أو يمدّد، ويبلّغ العميل."""
     until = max(await plan_until(uid), int(time.time())) + T.PLANS[code][1] * 86400
-    short = until - time.time() < 2 * 86400          # خطة اليوم مش محتاجة تنبيه «قربت تخلص»
+    if kind == 1:
+        until += 86400          # يوم سماح، لحد ما خصم الشهر الجديد يوصل
+    short = kind or until - time.time() < 2 * 86400          # خطة اليوم والاشتراك التلقائي مش محتاجين تنبيه «قربت تخلص»
     await asyncio.to_thread(store.set_plan, uid, until, 1 if short else 0)
-    await tell(bot, uid, T.PLAN_ON.format(boxes=T.PLAN_BOXES, until=day_of(until)), keyboard([(T.B_EMAIL, 'go:email', GREEN)]))
+    await tell(bot, uid, (T.PLAN_RENEWED if kind == 2 else T.PLAN_ON).format(boxes=T.PLAN_BOXES, until=day_of(until)), keyboard([(T.B_EMAIL, 'go:email', GREEN)]))
     await save_backup(bot)
     return until
 
@@ -3171,7 +3267,8 @@ async def on_plan_admin(message, bot, page, value):
     """المالك بس، الفحص في on_admin."""
     if page == 'subs':
         count, start, rows = await db(store.plans, int(time.time()), int(value or 0) * PAGE, PAGE, default=(0, 0, []))
-        await edit(message, T.SUBS.format(count=count), keyboard(
+        sales, stars = await db(store.stars, default=(0, 0))
+        await edit(message, T.SUBS.format(count=count, sales=sales, stars=stars), keyboard(
             *[[(f'{(name or str(uid))[:24]}  ·  {day_of(until)[:10]}', f'o:give:{uid}', BLUE)] for uid, name, until in rows],
             turn_keys(start // PAGE, count, PAGE, 'o:subs:{}'), [(T.B_BACK, 'o:home')]))
         return
@@ -3180,15 +3277,7 @@ async def on_plan_admin(message, bot, page, value):
     person = await db(store.person, uid) or {'id': uid, 'name': '', 'username': ''}
     name, now = label(person), await plan_until(uid)
     back = [(T.B_BACK, f'o:give:{uid}', None)]
-    if page in ('order', 'orderno'):
-        if code not in T.PLANS or not await db(store.take_order, uid, code, default=False):
-            await edit(message, T.ORDER_OLD)
-        elif page == 'order':
-            await edit(message, T.ORDER_DONE.format(name=name, until=day_of(await turn_on(bot, uid, code))))
-        else:
-            await tell(bot, uid, T.PLAN_NO)
-            await edit(message, T.ORDER_REFUSED.format(name=name))
-    elif page == 'giveask' and code in T.PLANS:
+    if page == 'giveask' and code in T.PLANS:
         until = max(now, int(time.time())) + T.PLANS[code][1] * 86400
         await edit(message, T.PLAN_GIVE_ASK.format(plan=T.PLANS[code][0], name=name, until=day_of(until)), keyboard(
             [(T.B_PLAN_GIVE_YES, f'o:giveyes:{uid}:{code}:{now}', GREEN)], back))
@@ -3201,7 +3290,7 @@ async def on_plan_admin(message, bot, page, value):
             await db(store.drop_plan, uid)
             now = 0
         await edit(message, T.PLAN_GIVE.format(name=name, now=T.PLAN_LINE.format(until=day_of(now)) if now else ''), keyboard(
-            *plan_rows(f'o:giveask:{uid}:{{}}'), [(T.B_PLAN_STOP, f'o:stop:{uid}', RED)] if now else [], [(T.B_BACK, 'o:subs:0', None)]))
+            *[[(plan[0], f'o:giveask:{uid}:{code}', BLUE)] for code, plan in T.PLANS.items()], [(T.B_PLAN_STOP, f'o:stop:{uid}', RED)] if now else [], [(T.B_BACK, 'o:subs:0', None)]))
 
 
 async def watch_plans(bot):
@@ -3228,14 +3317,10 @@ async def on_email(update: Update, context: Context):
         return
     if not box.READY:
         await edit(message, T.EMAIL_OFF, home_key())
-    elif page == 'plan' or page in ('pick', 'order') and value not in T.PLANS:
+    elif page == 'plan' or page == 'pick' and value not in T.PLANS:
         await edit(message, *await plan_screen(uid))
     elif page == 'pick':
-        name, _, price = T.PLANS[value]
-        await edit(message, T.PLAN_ASK.format(name=name, boxes=T.PLAN_BOXES, price=price), keyboard(
-            [(T.B_PLAN_SEND, f'e:order:{value}', GREEN)], [(T.B_BACK, 'e:plan', None)]))
-    elif page == 'order':
-        await send_order(message, query.from_user, context.bot, value)
+        await edit(message, *await pay_screen(context.bot, uid, value))
     elif page in ('new', 'type') and await email_full(uid):
         await edit(message, *await limit_screen(uid))
     elif page == 'new':
@@ -3354,7 +3439,7 @@ async def set_menu(app):
         await app.bot.do_api_request('setMySettings', api_kwargs={'can_connect_to_business': True})
     except TelegramError as error:
         log.warning("تفعيل التوصيل بالخاص: %s", error)
-    for work in (sweep(), keep_saving(app.bot), close_idle(app.bot), stay_awake(), watch_mail(app.bot), watch_plans(app.bot)):
+    for work in (sweep(), keep_saving(app.bot), close_idle(app.bot), stay_awake(), watch_mail(app.bot), watch_plans(app.bot), watch_stars(app.bot)):
         tasks.add(asyncio.create_task(work))
     try:          # اللي بيظهر في الشات قبل Start. الصورة نفسها بتتحط من BotFather
         if (await app.bot.get_my_description()).description != T.BEFORE_START:
@@ -3377,13 +3462,14 @@ def build():
     app = (Application.builder().token(TOKEN).concurrent_updates(16).post_init(set_menu).post_stop(before_stop)
            .defaults(Defaults(parse_mode=ParseMode.HTML, link_preview_options=LinkPreviewOptions(is_disabled=True)))
            .build())
+    app.add_handler(TypeHandler(Update, pay), group=-5)
     app.add_handler(TypeHandler(Update, guard_group), group=-4)
     app.add_handler(TypeHandler(Update, personal), group=-3)
     app.add_handler(TypeHandler(Update, track), group=-2)
     app.add_handler(TypeHandler(Update, gate), group=-1)
     new, private = filters.UpdateType.MESSAGE, filters.ChatType.PRIVATE
     for name, handler in (('start', start), ('help', show_help), ('id', show_id), ('wake', wake), ('qr', qr_command),
-                          ('pdf', pdf_command), ('phone', phone_command), ('admin', admin)):
+                          ('pdf', pdf_command), ('phone', phone_command), ('admin', admin), ('paysupport', pay_support)):
         app.add_handler(CommandHandler(name, handler, filters=new & private))
     app.add_handler(MessageHandler(new & private & filters.CONTACT, contact_shared))
     files = filters.AUDIO | filters.VOICE | filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.VIDEO_NOTE | filters.Document.ALL
