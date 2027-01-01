@@ -314,10 +314,10 @@ class Store:
         return rows[0][0] if rows else None
 
     def add_box(self, name, uid):
-        """True لو بقى بتاعه. الاسم اللي اتحذف بيفضل محجوز لصاحبه، عشان محدش ياخد حساباته."""
+        """True لو بقى بتاعه. اللي لسه محفوظ محدش يقدر يعمله، واللي اتحذف متاح لأي حد."""
         added = datetime.now(ZoneInfo('Africa/Cairo')).strftime('%Y-%m-%d %H:%M:%S.%f')
         self.run("INSERT INTO boxes (name, uid, added) VALUES (?, ?, ?) ON CONFLICT (name) DO NOTHING", name, uid, added)
-        self.run("UPDATE boxes SET gone = 0 WHERE name = ? AND uid = ?", name, uid)
+        self.run("UPDATE boxes SET uid = ?, added = ?, gone = 0 WHERE name = ? AND gone = 1", uid, added, name)
         return self.box_owner(name) == uid
 
     def drop_box(self, name, uid):

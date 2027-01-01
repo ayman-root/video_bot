@@ -2965,10 +2965,16 @@ def copy_key(text, value):
     return InlineKeyboardButton(text, copy_text=CopyTextButton(value), style=GREEN)
 
 
+def kind_screen(back='go:email'):
+    return T.EMAIL_KIND, keyboard([(f'@{box.DOMAIN}', 'e:type', GREEN)], [(T.B_BACK, back, None)])
+
+
 async def emails_screen(uid):
     if not box.READY:
         return T.EMAIL_SETUP if uid == OWNER else T.EMAIL_OFF, home_key()
     rows = await db(store.boxes, uid, default=[])
+    if not rows:
+        return kind_screen('go:home')
     keys = [[(('🔴 ' if fresh else '') + f'{address_of(name)}  ({count})', f'e:box:{name}:0', GREEN if fresh else BLUE)]
             for name, count, fresh in rows]
     return T.EMAILS.format(count=len(rows), limit=T.MAX_BOXES), keyboard(
@@ -2995,9 +3001,9 @@ def letter_screen(name, sender, subject, body, code, link):
 
 
 async def make_email(message, context, text):
-    """المستخدم كتب الاسم. بيفضل مستني لو الاسم ما نفعش."""
+    """المستخدم كتب البريد. بيفضل مستني لو ما نفعش."""
     uid, name = message.from_user.id, box.clean_name(text)
-    retry = keyboard([(T.B_EMAIL_RANDOM, 'e:random', BLUE)], [(T.B_BACK, 'go:email', None)])
+    retry = keyboard([(T.B_BACK, 'go:email', None)])
     if not name:
         await step(message, T.EMAIL_BAD, retry)
         return
@@ -3009,7 +3015,9 @@ async def make_email(message, context, text):
         await step(message, T.EMAIL_TAKEN, retry)
         return
     context.user_data.pop('wait', None)
-    await step(message, *await box_screen(uid, name))
+    await step(message, T.EMAIL_DONE.format(address=address_of(name)), InlineKeyboardMarkup([
+        [copy_key(T.B_EMAIL_COPY, address_of(name))],
+        *keyboard([(T.B_LETTER_BOX, f'e:box:{name}:0', BLUE)], [(T.B_BACK, 'go:email', None)]).inline_keyboard]))
     await save_backup(context.bot)          # على طول، عشان الإيميل ما يضيعش لو السيرفر وقف
 
 
@@ -3027,17 +3035,14 @@ async def on_email(update: Update, context: Context):
     page, _, value = query.data[2:].partition(':')
     if not box.READY:
         await edit(message, T.EMAIL_OFF, home_key())
-    elif page in ('new', 'random') and await email_full(uid):
+    elif page in ('new', 'type') and await email_full(uid):
         await edit(message, T.EMAIL_LIMIT.format(limit=T.MAX_BOXES), keyboard([(T.B_BACK, 'go:email', None)]))
     elif page == 'new':
+        await edit(message, *kind_screen())
+    elif page == 'type':
         context.user_data['wait'] = ('email',)
         await edit(message, T.EMAIL_ASK.format(domain=box.DOMAIN),
-                   keyboard([(T.B_EMAIL_RANDOM, 'e:random', BLUE)], [(T.B_BACK, 'go:email', None)]))
-    elif page == 'random':
-        name = box.random_name()
-        await db(store.add_box, name, uid)
-        await edit(message, *await box_screen(uid, name))
-        await save_backup(context.bot)
+                   keyboard([(T.B_BACK, 'go:email', None)]))
     elif page == 'box':
         name, _, number = value.partition(':')
         await edit(message, *await box_screen(uid, name, int(number or 0)))

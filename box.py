@@ -12,7 +12,6 @@ import html
 import imaplib
 import os
 import re
-import secrets
 from html.parser import HTMLParser
 
 USER = os.environ.get('MAIL_USER', '').strip().lower()
@@ -39,11 +38,6 @@ def clean_name(text):
 
 def taken_by_us(name):
     return name in RESERVED or bool(RESERVED_PART.search(name)) or name == USER.partition('@')[0]
-
-
-def random_name():
-    letters = 'abcdefghjkmnpqrstuvwxyz'
-    return ''.join(secrets.choice(letters) for _ in range(6)) + str(secrets.randbelow(9000) + 1000)
 
 
 # ---------- قراءة الرسالة ----------
