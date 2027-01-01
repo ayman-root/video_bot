@@ -30,6 +30,8 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS guards (uid BIGINT PRIMARY KEY, link TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)",
     "CREATE TABLE IF NOT EXISTS friends (uid BIGINT NOT NULL, peer BIGINT NOT NULL, PRIMARY KEY (uid, peer))",
     "CREATE TABLE IF NOT EXISTS plans (uid BIGINT PRIMARY KEY, until BIGINT NOT NULL, told INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS packs (id TEXT PRIMARY KEY, uid BIGINT NOT NULL, start BIGINT NOT NULL, until BIGINT NOT NULL,"
+    " told INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS payments (id TEXT PRIMARY KEY, charge TEXT NOT NULL, uid BIGINT NOT NULL, plan TEXT NOT NULL,"
     " stars INTEGER NOT NULL, day TEXT NOT NULL, back INTEGER NOT NULL DEFAULT 0, sub INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS visitors (uid BIGINT PRIMARY KEY, by_uid BIGINT NOT NULL)",
@@ -60,7 +62,9 @@ class Store:
             self.con.execute(line)
         for column in ("users ADD COLUMN gone_at TEXT NOT NULL DEFAULT ''",
                        "vault_files ADD COLUMN place BIGINT NOT NULL DEFAULT 0",      # أعمدة ماكانتش في النسخ القديمة
-                       "invites ADD COLUMN pay TEXT NOT NULL DEFAULT ''"):
+                       "invites ADD COLUMN pay TEXT NOT NULL DEFAULT ''",
+                       "boxes ADD COLUMN pack TEXT NOT NULL DEFAULT ''",
+                       "payments ADD COLUMN sub INTEGER NOT NULL DEFAULT 0", "payments ADD COLUMN pack TEXT NOT NULL DEFAULT ''"):
             try:
                 self.con.execute("ALTER TABLE " + column)
             except Exception:
@@ -261,41 +265,63 @@ class Store:
     def visitors(self, uid):
         return self.run("SELECT COUNT(*) FROM visitors WHERE by_uid = ?", uid)[0][0]
 
-    # ---------- الخطة المدفوعة ----------
-    def plan(self, uid):
-        """وقت نهاية الاشتراك، أو 0."""
-        rows = self.run("SELECT until FROM plans WHERE uid = ?", uid)
-        return rows[0][0] if rows else 0
+    # ---------- باقات الإيميلات ----------
+    # كل باقة ليها بدايتها ونهايتها، وكل إيميل تابع لباقة أو مجاني (pack فاضي)
+    def packs(self, uid):
+        """[(رقمها, البداية, النهاية, كام إيميل فيها)] بالترتيب."""
+        return self.run("SELECT p.id, p.start, p.until, COUNT(b.name) FROM packs p LEFT JOIN boxes b ON b.pack = p.id AND b.uid = p.uid AND b.gone = 0"
+                        " WHERE p.uid = ? GROUP BY p.id, p.start, p.until ORDER BY p.start, p.id", uid)
 
-    def set_plan(self, uid, until, told=0):
-        self.run("INSERT INTO plans (uid, until, told) VALUES (?, ?, ?) ON CONFLICT (uid) DO UPDATE SET until = excluded.until, told = excluded.told",
-                 uid, until, told)
+    def pack(self, pack):
+        """(صاحبها, النهاية) أو None."""
+        rows = self.run("SELECT uid, until FROM packs WHERE id = ?", pack)
+        return rows[0] if rows else None
 
-    def drop_plan(self, uid):
-        self.run("DELETE FROM plans WHERE uid = ?", uid)
+    def set_pack(self, pack, uid, start, until, told=0):
+        self.run("INSERT INTO packs (id, uid, start, until, told) VALUES (?, ?, ?, ?, ?)"
+                 " ON CONFLICT (id) DO UPDATE SET until = excluded.until, told = excluded.told", pack, uid, start, until, told)
 
-    def plans(self, now, start, count):
-        """المشتركين دلوقتي، الأقرب انتهاء الأول."""
-        size = self.run("SELECT COUNT(*) FROM plans WHERE until > ?", now)[0][0]
+    def all_packs(self, now, start, count):
+        """الباقات الشغالة، الأقرب انتهاء الأول."""
+        size = self.run("SELECT COUNT(*) FROM packs WHERE until > ?", now)[0][0]
         start = max(0, min(start, (size - 1) // count * count))
-        return size, start, self.run("SELECT p.uid, COALESCE(u.name, ''), p.until FROM plans p LEFT JOIN users u ON u.id = p.uid"
-                                     " WHERE p.until > ? ORDER BY p.until, p.uid LIMIT ? OFFSET ?", now, count, start)
+        return size, start, self.run("SELECT p.uid, COALESCE(u.name, ''), p.until FROM packs p LEFT JOIN users u ON u.id = p.uid"
+                                     " WHERE p.until > ? ORDER BY p.until, p.id LIMIT ? OFFSET ?", now, count, start)
 
-    def plans_to_tell(self, now, soon):
-        """[(uid, until, told)]: اللي قرب يخلص أو خلص ولسه ما اتبلّغش. told: 1 اتقاله قرب، و2 اتقاله خلص."""
-        return self.run("SELECT uid, until, told FROM plans WHERE (until <= ? AND told < 2) OR (until <= ? AND told < 1)", now, soon)
+    def packs_to_tell(self, now, soon):
+        """[(رقمها, صاحبها, النهاية)]. told: 1 اتقاله قربت تخلص، و2 اتقاله خلصت."""
+        return self.run("SELECT id, uid, until FROM packs WHERE (until <= ? AND told < 2) OR (until <= ? AND told < 1)", now, soon)
 
-    def told_plan(self, uid, told):
-        self.run("UPDATE plans SET told = ? WHERE uid = ?", told, uid)
+    def told_pack(self, pack, told):
+        self.run("UPDATE packs SET told = ? WHERE id = ?", told, pack)
 
-    def add_payment(self, key, charge, uid, plan, stars, sub=0):
+    def clean_packs(self, now):
+        """الباقات اللي خلصت ومفيهاش إيميلات."""
+        self.run("DELETE FROM packs WHERE until <= ? AND told = 2 AND NOT EXISTS"
+                 " (SELECT 1 FROM boxes WHERE boxes.pack = packs.id AND boxes.gone = 0)", now)
+
+    def box_until(self, name):
+        """نهاية باقة الإيميل، أو None لو مجاني."""
+        rows = self.run("SELECT p.until FROM boxes b JOIN packs p ON p.id = b.pack WHERE b.name = ? AND b.gone = 0", name)
+        return rows[0][0] if rows else None
+
+    def old_plans(self, free):
+        """ينقل الخطط القديمة لباقات، مرة واحدة."""
+        for uid, until in self.run("SELECT uid, until FROM plans"):
+            pack = f'old{uid}'
+            self.run("INSERT INTO packs (id, uid, start, until) VALUES (?, ?, 0, ?) ON CONFLICT (id) DO NOTHING", pack, uid, until)
+            for name, *_ in self.boxes(uid)[free:]:
+                self.run("UPDATE boxes SET pack = ? WHERE name = ?", pack, name)
+            self.run("DELETE FROM plans WHERE uid = ?", uid)
+
+    def add_payment(self, key, charge, uid, plan, stars, sub=0, pack=''):
         """True لو الدفعة جديدة، عشان نفس الدفعة ما تتحسبش مرتين."""
-        return bool(self.run("INSERT INTO payments (id, charge, uid, plan, stars, day, sub) VALUES (?, ?, ?, ?, ?, ?, ?)"
-                             " ON CONFLICT (id) DO NOTHING RETURNING id", key, charge, uid, plan, stars, today(), sub))
+        return bool(self.run("INSERT INTO payments (id, charge, uid, plan, stars, day, sub, pack) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                             " ON CONFLICT (id) DO NOTHING RETURNING id", key, charge, uid, plan, stars, today(), sub, pack))
 
     def payment(self, key):
-        """(رقم الدفعة, صاحبها, الخطة, النجوم, اترجعت, اشتراك شهري)."""
-        rows = self.run("SELECT charge, uid, plan, stars, back, sub FROM payments WHERE id = ?", key)
+        """(رقم الدفعة, صاحبها, الخطة, النجوم, اترجعت, اشتراك شهري, الباقة)."""
+        rows = self.run("SELECT charge, uid, plan, stars, back, sub, pack FROM payments WHERE id = ?", key)
         return rows[0] if rows else None
 
     def paid_back(self, key):
@@ -347,10 +373,10 @@ class Store:
 
     # ---------- الإيميلات ----------
     def boxes(self, uid):
-        """[(الاسم, كل الرسايل, الجديد)]."""
-        return self.run("SELECT b.name, COUNT(l.id), COALESCE(SUM(CASE WHEN l.seen = 0 THEN 1 ELSE 0 END), 0) FROM boxes b"
+        """[(الاسم, كل الرسايل, الجديد, الباقة)]."""
+        return self.run("SELECT b.name, COUNT(l.id), COALESCE(SUM(CASE WHEN l.seen = 0 THEN 1 ELSE 0 END), 0), b.pack FROM boxes b"
                         " LEFT JOIN letters l ON l.box = b.name WHERE b.uid = ? AND b.gone = 0"
-                        " GROUP BY b.name, b.added ORDER BY b.added, b.name", uid)
+                        " GROUP BY b.name, b.added, b.pack ORDER BY b.added, b.name", uid)
 
     def boxes_today(self, uid):
         return self.run("SELECT COUNT(*) FROM boxes WHERE uid = ? AND added LIKE ?", uid, today() + '%')[0][0]
@@ -360,11 +386,11 @@ class Store:
         rows = self.run("SELECT uid FROM boxes WHERE name = ? AND gone = 0", name)
         return rows[0][0] if rows else None
 
-    def add_box(self, name, uid):
+    def add_box(self, name, uid, pack=''):
         """True لو بقى بتاعه. اللي لسه محفوظ محدش يقدر يعمله، واللي اتحذف متاح لأي حد."""
         added = datetime.now(ZoneInfo('Africa/Cairo')).strftime('%Y-%m-%d %H:%M:%S.%f')
-        self.run("INSERT INTO boxes (name, uid, added) VALUES (?, ?, ?) ON CONFLICT (name) DO NOTHING", name, uid, added)
-        self.run("UPDATE boxes SET uid = ?, added = ?, gone = 0 WHERE name = ? AND gone = 1", uid, added, name)
+        self.run("INSERT INTO boxes (name, uid, added, pack) VALUES (?, ?, ?, ?) ON CONFLICT (name) DO NOTHING", name, uid, added, pack)
+        self.run("UPDATE boxes SET uid = ?, added = ?, pack = ?, gone = 0 WHERE name = ? AND gone = 1", uid, added, pack, name)
         return self.box_owner(name) == uid
 
     def drop_box(self, name, uid):
