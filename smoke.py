@@ -26,6 +26,15 @@ with media.workspace() as folder:
     code = os.path.join(folder, 'qr.png')
     segno.make("تجربة", micro=False).save(code, scale=8)
     assert media.read_qr(code) == "تجربة"
+    import sticker
+    from PIL import Image, features
+    assert features.check('raqm') and features.check('fribidi'), "الكتابة العربي على الستيكر"
+    photo = Image.new('RGB', (600, 800), 'white')
+    photo.paste('#a03020', (180, 200, 420, 800))
+    photo.save(os.path.join(folder, 'p.jpg'))
+    for shape in ('full', 'square', 'cut'):
+        done = sticker.make(os.path.join(folder, 'p.jpg'), os.path.join(folder, 's.webp'), folder, shape, "تجربة")
+        assert os.path.getsize(done) < 100_000
 print("كل أدوات الملفات شغالة")
 
 import bot  # noqa: E402,F401  الملف الرئيسي بيفتح سليم

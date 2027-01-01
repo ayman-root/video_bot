@@ -27,7 +27,7 @@ from datetime import date
 from urllib.parse import quote
 
 import segno
-from flask import Flask, request
+from flask import Flask, Response, request
 from telegram import (BotCommand, BotCommandScopeChat, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaDocument,
                       InputMediaPhoto,
                       KeyboardButton, LinkPreviewOptions, ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyParameters, Update)
@@ -40,6 +40,7 @@ import box
 import docs
 import media
 import phone
+import sticker
 import texts as T
 import vault
 from store import BLOCKED, MUTED, ON, Store, today
@@ -265,7 +266,7 @@ async def home_screen(uid):
         [(T.K_PANEL, 'o:home', RED)] if OWNER and uid == OWNER else [],
         [(T.B_DOWNLOAD, 'go:dl')], *sections(),
         [(T.B_PHONE, 'go:phone'), (T.B_QR, 'go:qr')], [(T.B_CALC, 'go:calc'), (T.B_GUIDE, 'go:guide')],
-        [(T.B_EMAIL, 'go:email', GREEN)] if box.READY else [],
+        [(T.B_EMAIL, 'go:email', GREEN)] if box.READY or OWNER and uid == OWNER else [],
         [(T.B_INVITE, 'go:invite', GREEN)] if await invites_on() else [],
         [(T.B_SHARE, 'go:share', None), (T.B_CONTACT, 'go:contact', None)],
         [(T.B_NOTIFY_OFF, 'go:notify', RED) if state == MUTED else (T.B_NOTIFY_ON, 'go:notify', None)])
@@ -493,6 +494,9 @@ async def on_text(update: Update, context: Context):
     if wait and wait[0] == 'wallet' and message.text:
         await read_wallet(message, context, wait[1])
         return
+    if wait and wait[0] == 'sticker' and message.text and not re.search(r'https?://', text):
+        await sticker_words(message, context, wait, text)
+        return
     if wait and wait[0] == 'email' and message.text and not re.search(r'https?://', text):
         await make_email(message, context, text)
         return
@@ -610,6 +614,8 @@ async def on_media(update: Update, context: Context):
     if wait and wait[0] in ('contact', 'reply'):
         await pass_message(message, context, wait)
         return
+    if wait and wait[0] == 'sticker':          # صورة جديدة، فالقديمة خلاص
+        context.user_data.pop('wait')
     uid, file = update.effective_user.id, message.message_id
 
     async def show(text, markup, reply=True):
@@ -922,11 +928,145 @@ async def collect_page(message, context):
 SETTLE = 0.8
 
 
+def sticker_text(shape, note=''):
+    return (f'{note}\n\n' if note else '') + T.STICKER_TEXT.format(limit=sticker.MAX_TEXT), keyboard(
+        [(T.B_ST_PLAIN, f'p:plain:{shape}', GREEN)], [(T.B_BACK, 'p:sticker', None)])
+
+
+async def sticker_words(message, context, wait, text):
+    """المستخدم كتب الكلام اللي على الستيكر."""
+    _, shape, file_id, status = wait
+    await remove(message)
+    words = sticker.clean_text(text)
+    if not words or len(words) > sticker.MAX_TEXT:
+        await edit(status, *sticker_text(shape, T.STICKER_LONG.format(limit=sticker.MAX_TEXT) if words else T.STICKER_NO_TEXT))
+        return
+    if message.from_user.id in busy:
+        return
+    context.user_data.pop('wait', None)
+    await make_sticker(context.bot, message.from_user.id, status, file_id, shape, words)
+
+
+async def make_sticker(bot, uid, status, file_id, shape, text=''):
+    busy.add(uid)
+    try:
+        stop = await blocked_by(bot, uid)
+        if stop:
+            await edit(status, stop[0], stop[1] or home_key())
+            return
+        await edit(status, T.WORKING)
+        async with slots, office:            # القص بياخد رام، فواحدة في المرة
+            with media.workspace() as folder:
+                source = os.path.join(folder, 'image')
+                await (await bot.get_file(file_id)).download_to_drive(source)
+                out = await asyncio.to_thread(sticker.make, source, os.path.join(folder, 's.webp'), folder, shape, text)
+                with open(out, 'rb') as f:
+                    sent = await bot.send_sticker(status.chat.id, f, reply_markup=home_key())
+        try:
+            if HOST.startswith('https://'):      # اللينك محتاج رقم الستيكر، وده بيتعرف بعد الإرسال
+                await sent.edit_reply_markup(home_key([(T.B_WHATSAPP, sticker_link(sent.sticker.file_id), GREEN)]))
+        except TelegramError as error:
+            log.warning("زرار واتساب: %s", error)
+        await used(bot, uid)
+        await remove(status)
+    except media.Problem as error:
+        await edit(status, str(error), keyboard([(T.B_BACK, 'p:sticker', None)]))
+    except Exception as error:
+        log.warning("الستيكر: %s: %s", type(error).__name__, str(error)[:300])
+        await edit(status, T.TOOL_FAILED, menu_for(status))
+    finally:
+        busy.discard(uid)
+
+
+# ---------- تصدير الستيكر لواتساب ----------
+def sticker_sign(file_id):
+    return hmac.new(HOOK_SECRET.encode(), f'sticker:{file_id}'.encode(), hashlib.sha256).hexdigest()[:24]
+
+
+def sticker_link(file_id, page=''):
+    return f'{HOST}/sticker{page}?f={quote(file_id, safe="")}&s={sticker_sign(file_id)}'
+
+
+STICKER_PAGE = """<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><title>%(title)s</title><style>body{margin:0;min-height:100vh;display:grid;place-content:center;justify-items:center;
+gap:16px;padding:24px;box-sizing:border-box;background:#0b4f56;color:#fff;font:17px/1.6 -apple-system,system-ui,sans-serif;text-align:center}
+h1{margin:0;font-size:26px}p{margin:0;max-width:340px}img{width:min(70vw,280px);height:auto}
+button,a{display:block;box-sizing:border-box;width:min(86vw,340px);border:0;border-radius:14px;padding:16px;font:700 19px -apple-system,system-ui,sans-serif;
+color:#06270f;background:#25d366;text-decoration:none}a{background:#ffffff26;color:#fff}button:disabled{opacity:.6}</style>
+<h1>%(title)s</h1><img src="%(webp)s" alt=""><button id="s" disabled>%(share)s</button><a href="%(png)s" download="sticker.png">%(save)s</a>
+<p id="m" role="status">%(note)s</p><script>const b=document.getElementById('s'),m=document.getElementById('m');let file;
+fetch(%(data)s).then(r=>{if(!r.ok)throw 0;return r.blob()}).then(x=>{file=new File([x],'sticker.webp',{type:'image/webp'})}).catch(()=>{}).finally(()=>{b.disabled=false});
+b.onclick=async()=>{if(!file||!navigator.canShare||!navigator.canShare({files:[file]})){m.textContent=%(old)s;return}
+try{await navigator.share({files:[file]})}catch(e){if(e.name!=='AbortError')m.textContent=%(old)s}}</script></html>"""
+
+
+def sticker_file():
+    """ملف الستيكر من تليجرام، لو اللينك طالع من البوت فعلًا."""
+    file_id = request.args.get('f', '')
+    if not hmac.compare_digest(request.args.get('s', '').encode(), sticker_sign(file_id).encode()):
+        return None
+    try:
+        with urllib.request.urlopen(f'https://api.telegram.org/bot{TOKEN}/getFile?file_id={quote(file_id, safe="")}', timeout=20) as page:
+            path = json.load(page)['result']['file_path']
+        with urllib.request.urlopen(f'https://api.telegram.org/file/bot{TOKEN}/{quote(path)}', timeout=20) as page:
+            return page.read(1_000_000)
+    except (OSError, ValueError, KeyError) as error:
+        log.warning("ملف الستيكر: %s", type(error).__name__)
+        return None
+
+
+@app_flask.route('/sticker')
+def sticker_page():
+    file_id = request.args.get('f', '')
+    if not hmac.compare_digest(request.args.get('s', '').encode(), sticker_sign(file_id).encode()):
+        return T.WA_GONE, 404
+    webp, png = sticker_link(file_id, '.webp').removeprefix(HOST), sticker_link(file_id, '.png').removeprefix(HOST)
+    return STICKER_PAGE % {'title': T.WA_TITLE, 'share': T.WA_SHARE, 'save': T.WA_SAVE, 'note': T.WA_NOTE, 'old': json.dumps(T.WA_OLD),
+                           'webp': html.escape(webp), 'png': html.escape(png), 'data': json.dumps(webp).replace('<', '\\u003c')}
+
+
+@app_flask.route('/sticker.webp')
+@app_flask.route('/sticker.png')
+def sticker_data():
+    data = sticker_file()
+    if not data:
+        return T.WA_GONE, 404
+    kind = request.path.rpartition('.')[2]
+    if kind == 'png':
+        out = io.BytesIO()
+        with media.Image.open(io.BytesIO(data)) as image:
+            image.save(out, 'PNG')
+        data = out.getvalue()
+    return Response(data, mimetype=f'image/{kind}', headers={'Cache-Control': 'private, max-age=600'})
+
+
 async def on_photo_tool(update: Update, context: Context):
     query = update.callback_query
     uid, bot, status = query.from_user.id, context.bot, query.message
     name = query.data[2:]
     photo = photo_of(status.reply_to_message)
+    context.user_data.pop('wait', None)
+    step_, _, shape = name.partition(':')
+    if step_ in ('sticker', 'shape', 'plain'):
+        if not photo or (photo.file_size or 0) > TOOL_BYTES:
+            await query.answer(T.FILE_GONE, show_alert=True)
+        elif uid in busy:
+            await query.answer(T.BUSY, show_alert=True)
+        elif step_ == 'plain':
+            await query.answer()
+            await make_sticker(bot, uid, status, photo.file_id, shape)
+        else:
+            await query.answer()
+            if step_ == 'shape':
+                context.user_data['wait'] = ('sticker', shape, photo.file_id, status)
+            await edit(status, *(sticker_text(shape) if step_ == 'shape' else (T.STICKER_SHAPE, keyboard(
+                [(T.B_ST_CUT, 'p:shape:cut', GREEN)], [(T.B_ST_SQUARE, 'p:shape:square'), (T.B_ST_FULL, 'p:shape:full')],
+                [(T.B_BACK, 'p:menu', None)]))))
+        return
+    if name == 'menu':
+        await query.answer()
+        await edit(status, T.PHOTO, photo_menu())
+        return
     if name == 'pdf':
         if not photo:
             await query.answer(T.FILE_GONE, show_alert=True)
@@ -939,7 +1079,7 @@ async def on_photo_tool(update: Update, context: Context):
     if name == 'make' and not (pdf and pdf['files']):
         await query.answer(T.PDF_EMPTY, show_alert=True)
         return
-    if name in ('sticker', 'ocr', 'qr') and (not photo or (photo.file_size or 0) > TOOL_BYTES):
+    if name in ('ocr', 'qr') and (not photo or (photo.file_size or 0) > TOOL_BYTES):
         await query.answer(T.FILE_GONE, show_alert=True)
         return
     if uid in busy:
@@ -956,12 +1096,7 @@ async def on_photo_tool(update: Update, context: Context):
         async with slots:
             with media.workspace() as folder:
                 source = os.path.join(folder, 'image')
-                if name == 'sticker':
-                    await (await bot.get_file(photo.file_id)).download_to_drive(source)
-                    out = await asyncio.to_thread(media.sticker, source, os.path.join(folder, 's.webp'))
-                    with open(out, 'rb') as f:
-                        await bot.send_sticker(status.chat.id, f, reply_markup=home_key())
-                elif name in ('ocr', 'qr'):
+                if name in ('ocr', 'qr'):
                     await (await bot.get_file(photo.file_id)).download_to_drive(source)
                     if name == 'ocr':
                         async with office:
@@ -2488,7 +2623,7 @@ def copy_key(text, value):
 
 async def emails_screen(uid):
     if not box.READY:
-        return T.EMAIL_OFF, home_key()
+        return T.EMAIL_SETUP if uid == OWNER else T.EMAIL_OFF, home_key()
     rows = await db(store.boxes, uid, default=[])
     keys = [[(('🔴 ' if fresh else '') + f'{address_of(name)}  ({count})', f'e:box:{name}:0', GREEN if fresh else BLUE)]
             for name, count, fresh in rows]

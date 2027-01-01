@@ -1,0 +1,2 @@
+u2netp.onnx: U-2-Net (Xuebin Qin et al.), Apache License 2.0, https://github.com/xuebinqin/U-2-Net
+Cairo-Black.ttf: Cairo, SIL Open Font License 1.1 (Cairo-OFL.txt)

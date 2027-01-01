@@ -374,18 +374,6 @@ def light(image, side):
     return ImageOps.exif_transpose(image)
 
 
-def sticker(source, out):
-    with Image.open(source) as image:
-        image = light(image, 1024).convert('RGBA')
-        ratio = 512 / max(image.size)
-        image = image.resize([max(1, round(s * ratio)) for s in image.size], Image.Resampling.LANCZOS)
-        for quality in (90, 70, 50, 30):
-            image.save(out, 'WEBP', quality=quality)
-            if os.path.getsize(out) <= 500_000:
-                break
-    return out
-
-
 def add_page(source, pdf):
     """يضيف صورة للملف واحدة واحدة عشان الرام."""
     with Image.open(source) as image:
