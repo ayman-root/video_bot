@@ -465,7 +465,7 @@ async def send_phone(message, text):
     rows = [[button(T.B_WHATSAPP, f"https://wa.me/{found['full'][1:]}", GREEN)]] if found['mobile'] else []
     rows.append([InlineKeyboardButton(T.B_COPY, copy_text=CopyTextButton(found['full']), style=BLUE),
                  InlineKeyboardButton(T.B_AGAIN, callback_data='go:phone', style=BLUE)])
-    await step(message, T.PHONE_CARD.format(**found), InlineKeyboardMarkup(rows + [home]))
+    await step(message, T.PHONE_CARD.format(**found, whatsapp=T.PHONE_WHATSAPP if found['mobile'] else ''), InlineKeyboardMarkup(rows + [home]))
 
 
 async def send_qr(message, text):
