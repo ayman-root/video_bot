@@ -25,6 +25,8 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS boxes (name TEXT PRIMARY KEY, uid BIGINT NOT NULL, added TEXT NOT NULL, gone INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS letters (id TEXT PRIMARY KEY, box TEXT NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL,"
     " body TEXT NOT NULL, code TEXT NOT NULL, link TEXT NOT NULL, added TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS channels (id BIGINT PRIMARY KEY, uid BIGINT NOT NULL, title TEXT NOT NULL, link TEXT NOT NULL, added TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS visitors (uid BIGINT PRIMARY KEY, by_uid BIGINT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
 )
 ON, MUTED, BLOCKED = 0, 1, 2
@@ -217,6 +219,41 @@ class Store:
 
     def clear_mails(self, until):
         self.run("DELETE FROM mails WHERE added <= ?", until)
+
+    # ---------- قنوات المستخدمين ----------
+    def add_channel(self, chat_id, uid, title, link):
+        """True لو بقت بتاعته، وFalse لو مستخدم تاني ضايفها."""
+        self.run("INSERT INTO channels (id, uid, title, link, added) VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+                 chat_id, uid, title, link, today())
+        self.run("UPDATE channels SET title = ?, link = ? WHERE id = ? AND uid = ?", title, link, chat_id, uid)
+        return bool(self.run("SELECT 1 FROM channels WHERE id = ? AND uid = ?", chat_id, uid))
+
+    def channels(self, uid):
+        return self.run("SELECT id, title, link FROM channels WHERE uid = ? ORDER BY added, id", uid)
+
+    def channel(self, chat_id):
+        rows = self.run("SELECT id, uid, title, link FROM channels WHERE id = ?", chat_id)
+        return rows[0] if rows else None
+
+    def all_channels(self, start, count):
+        size = self.run("SELECT COUNT(*) FROM channels")[0][0]
+        start = max(0, min(start, (size - 1) // count * count))
+        return size, start, self.run("SELECT id, uid, title, link FROM channels ORDER BY added DESC, id LIMIT ? OFFSET ?", count, start)
+
+    def drop_channel(self, chat_id):
+        self.run("DELETE FROM channels WHERE id = ?", chat_id)
+
+    def visit(self, uid, by):
+        """دخل من لينك قنوات مستخدم. آخر لينك هو اللي بيتحسب."""
+        if uid != by and self.channels(by):
+            self.run("INSERT INTO visitors (uid, by_uid) VALUES (?, ?) ON CONFLICT (uid) DO UPDATE SET by_uid = excluded.by_uid", uid, by)
+
+    def visit_channels(self, uid):
+        """القنوات اللي لازم يشترك فيها عشان اللينك اللي دخل منه."""
+        return self.run("SELECT c.id, c.title, c.link FROM visitors v JOIN channels c ON c.uid = v.by_uid WHERE v.uid = ? ORDER BY c.added, c.id", uid)
+
+    def visitors(self, uid):
+        return self.run("SELECT COUNT(*) FROM visitors WHERE by_uid = ?", uid)[0][0]
 
     # ---------- الإيميلات ----------
     def boxes(self, uid):

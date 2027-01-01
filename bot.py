@@ -268,6 +268,7 @@ async def home_screen(uid):
         [(T.B_PHONE, 'go:phone'), (T.B_QR, 'go:qr')], [(T.B_CALC, 'go:calc'), (T.B_GUIDE, 'go:guide')],
         [(T.B_EMAIL, 'go:email', GREEN)] if box.READY or OWNER and uid == OWNER else [],
         [(T.B_INVITE, 'go:invite', GREEN)] if await invites_on() else [],
+        [(T.B_CHANNELS, 'go:channels', BLUE)],
         [(T.B_SHARE, 'go:share', None), (T.B_CONTACT, 'go:contact', None)],
         [(T.B_NOTIFY_OFF, 'go:notify', RED) if state == MUTED else (T.B_NOTIFY_ON, 'go:notify', None)])
 
@@ -324,8 +325,17 @@ async def force_on():
     return await db(store.get, 'force', '1', default='') == '1'
 
 
-def join_screen():
-    return T.JOIN, keyboard([(T.B_JOIN, f"https://t.me/{T.CHANNEL.lstrip('@')}", BLUE)], [(T.B_JOINED, 'go:joined')])
+def join_screen(missing):
+    """missing: [(العنوان, اللينك)] للقنوات اللي لسه ما اشتركش فيها."""
+    return T.JOIN if len(missing) == 1 else T.JOIN_MANY, keyboard(*[[(title, link, BLUE)] for title, link in missing],
+                                                                  [(T.B_JOINED, 'go:joined')])
+
+
+async def must_join(bot, uid, fresh=False):
+    """قناة البوت لو شغالة، وقنوات اللي دخل من لينكه."""
+    wanted = [(T.CHANNEL, T.B_JOIN, f"https://t.me/{T.CHANNEL.lstrip('@')}")] if await force_on() else []
+    wanted += [(chat, T.B_JOIN_NAMED.format(title=title[:40]), link) for chat, title, link in await db(store.visit_channels, uid, default=[])]
+    return [(title, link) for chat, title, link in wanted if not await joined(bot, uid, chat, fresh)]
 
 
 async def gate(update: Update, context: Context):
@@ -333,7 +343,10 @@ async def gate(update: Update, context: Context):
     user, chat, query = update.effective_user, update.effective_chat, update.callback_query
     if not user or user.id == OWNER or not chat or chat.type != 'private' or not (update.message or query):
         return
-    if query and query.data in ('go:joined', 'go:mute') or not await force_on() or await joined(context.bot, user.id):
+    if query and query.data in ('go:joined', 'go:mute'):
+        return
+    missing = await must_join(context.bot, user.id)
+    if not missing:
         return
     if query:
         await query.answer()
@@ -343,25 +356,25 @@ async def gate(update: Update, context: Context):
         if len(asked) > 5000:
             asked.clear()
         asked[user.id] = time.time()
-        text, markup = join_screen()
+        text, markup = join_screen(missing)
         await panel(context.bot, user.id, text, markup, fresh=True)
     raise ApplicationHandlerStop
 
 
-async def joined(bot, uid, fresh=False):
-    if not fresh and time.time() - members.get(uid, 0) < 60:
+async def joined(bot, uid, chat, fresh=False):
+    if not fresh and time.time() - members.get((chat, uid), 0) < 60:
         return True
     try:
-        member = await bot.get_chat_member(T.CHANNEL, uid)
+        member = await bot.get_chat_member(chat, uid)
     except TelegramError as error:
         log.warning("الاشتراك الإجباري: %s", error)
         return True    # المشكلة من عندنا، ما نوقفش المستخدم
     if member.status in ('member', 'administrator', 'creator') or getattr(member, 'is_member', False):
         if len(members) > 20000:
             members.clear()
-        members[uid] = time.time()
+        members[chat, uid] = time.time()
         return True
-    members.pop(uid, None)
+    members.pop((chat, uid), None)
     return False
 
 
@@ -370,8 +383,9 @@ async def blocked_by(bot, uid):
     await db(store.seen, uid)
     if uid == OWNER:
         return None
-    if await force_on() and not await joined(bot, uid):
-        return join_screen()
+    missing = await must_join(bot, uid)
+    if missing:
+        return join_screen(missing)
     if await db(store.used_today, uid, default=0) >= T.DAILY_LIMIT:
         return T.LIMIT.format(limit=T.DAILY_LIMIT), None
     return None
@@ -964,7 +978,7 @@ async def make_sticker(bot, uid, status, file_id, shape, text=''):
                     sent = await bot.send_sticker(status.chat.id, f, reply_markup=home_key())
         try:
             if HOST.startswith('https://'):      # اللينك محتاج رقم الستيكر، وده بيتعرف بعد الإرسال
-                await sent.edit_reply_markup(home_key([(T.B_WHATSAPP, sticker_link(sent.sticker.file_id), GREEN)]))
+                await sent.edit_reply_markup(home_key([(T.B_ST_WA, sticker_link(sent.sticker.file_id), GREEN)]))
         except TelegramError as error:
             log.warning("زرار واتساب: %s", error)
         await used(bot, uid)
@@ -1922,7 +1936,7 @@ async def on_go(update: Update, context: Context):
     if not getattr(message, 'text', None) and page not in ('mute', 'joined'):      # زرار تحت نتيجة (ستيكر أو ملف): النتيجة تفضل، واللوحة تفتح تحتها
         message = await panel(context.bot, uid, T.WORKING, fresh=True)
     if page == 'joined':
-        if not await joined(context.bot, uid, fresh=True):
+        if await must_join(context.bot, uid, fresh=True):
             await query.answer(T.JOIN_NOT_YET, show_alert=True)
             return
         await query.answer()
@@ -1956,6 +1970,8 @@ async def on_go(update: Update, context: Context):
         await edit(message, *await invite_screen(uid))
     elif page == 'share':
         await edit(message, *share_screen(uid))
+    elif page == 'channels':
+        await edit(message, *await channels_screen(uid))
     elif page == 'email':
         await edit(message, *await emails_screen(uid))
     elif page == 'sendref':
@@ -2131,6 +2147,9 @@ known = {}      # آخر بيانات اتسجلت لكل مستخدم، عشا�
 
 async def track(update: Update, context: Context):
     user, chat, change = update.effective_user, update.effective_chat, update.my_chat_member
+    if change and chat.type == 'channel':
+        await channel_change(context.bot, change)
+        return
     if change and chat.type == 'private' and change.new_chat_member.status == 'kicked':   # قفل البوت
         known.pop(user.id, None)
         await db(store.set_state, user.id, BLOCKED)
@@ -2149,6 +2168,9 @@ async def track(update: Update, context: Context):
     started = re.fullmatch(r'/start ref_(\d{1,16})', (update.message.text or '') if update.message else '')
     if started and user.id != OWNER and await invites_on():      # قبل التسجيل، عشان نعرف إنه جديد فعلًا
         await db(store.invite, user.id, int(started[1]))
+    visit = re.fullmatch(r'/start ch_(\d{1,16})', (update.message.text or '') if update.message else '')
+    if visit and user.id != OWNER:
+        await db(store.visit, user.id, int(visit[1]))
     data = (today(), user.full_name[:80], user.username or '')
     if known.get(user.id) != data and await db(store.seen, user.id, *data[1:], default=False) is not False:
         if len(known) > 20000:
@@ -2181,6 +2203,7 @@ async def admin_screen(bot):
         warning += T.ADMIN_MAIL_SETUP
     elif mail_state['error']:
         warning += T.ADMIN_MAIL_ERROR.format(error=html.escape(mail_state['error']))
+    channels = (await db(store.all_channels, 0, 1, default=(0, 0, [])))[0]
     people, paid, asked = await db(store.invite_totals, default=([], 0, 0))
     good = sum(used + new for used, new in people)
     if good or paid:
@@ -2188,6 +2211,7 @@ async def admin_screen(bot):
     return T.ADMIN.format(warning=warning, **numbers), keyboard(
         [(T.B_USERS.format(count=numbers['users']), 'o:count', BLUE)],
         [((T.B_INBOX_NEW if new_mails else T.B_INBOX).format(count=mails, new=new_mails), 'o:inbox:0', GREEN if new_mails else BLUE)],
+        [(T.B_ALL_CHANNELS.format(count=channels), 'o:channels:0', BLUE)] if channels else [],
         [(T.B_SEND, 'o:send', GREEN), (T.B_REFRESH, 'o:home', BLUE)],
         [(T.B_INV_ON, 'o:invites', GREEN) if await invites_on() else (T.B_INV_OFF, 'o:invites', RED)],
         [(T.B_FORCE_ON, 'o:force', GREEN) if force else (T.B_FORCE_OFF, 'o:force', RED)],
@@ -2501,6 +2525,17 @@ async def on_admin(update: Update, context: Context):
     elif page == 'dropyes':
         await db(store.drop_mails, int(value))
         await edit(message, *await inbox_screen())
+    elif page == 'channels':
+        await edit(message, *await all_channels_screen(int(value or 0)))
+    elif page == 'chdrop':
+        row = await db(store.channel, int(value))
+        await edit(message, *(channel_ask(row[2], f'o:chyes:{value}', 'o:channels:0') if row else await all_channels_screen()))
+    elif page == 'chyes':
+        row = await db(store.channel, int(value))
+        if row:
+            await db(store.drop_channel, row[0])
+            await tell(context.bot, row[1], T.CHANNEL_REMOVED.format(title=html.escape(row[2])))
+        await edit(message, *await all_channels_screen())
     elif page == 'count':
         await edit(message, *await crowd_screen())
     elif page == 'find':
@@ -2606,6 +2641,89 @@ async def before_stop(app):
     for uid in list(open_vaults):
         await lock_vault(app.bot, uid)
     await save_backup(app.bot)
+
+
+# ---------- قنوات المستخدمين ----------
+ADMINS = ('administrator', 'creator')
+
+
+async def tell(bot, uid, text, markup=None):
+    """رسالة لمستخدم، ولو مش فاتح البوت عادي."""
+    try:
+        await bot.send_message(uid, text, reply_markup=markup)
+    except TelegramError:
+        pass
+
+
+def channel_ask(title, yes, back):
+    return T.CHANNEL_DROP_ASK.format(title=html.escape(title)), keyboard([(T.B_CHANNEL_DROP_YES, yes, RED)], [(T.B_BACK, back, None)])
+
+
+async def channels_screen(uid):
+    rows = await db(store.channels, uid, default=[])
+    add = [(T.B_CHANNEL_ADD, f"https://t.me/{share['bot']}?startchannel&admin=invite_users", GREEN)] if len(rows) < T.MAX_CHANNELS else []
+    if not rows:
+        return T.CHANNELS_NONE, keyboard(add, [(T.B_CHANNEL_CHECK, 'go:channels', BLUE)], [(T.B_BACK, 'go:home')])
+    link = f"https://t.me/{share['bot']}?start=ch_{uid}"
+    names = '\n'.join(f'• <a href="{html.escape(address)}">{html.escape(title)}</a>' for _, title, address in rows)
+    markup = keyboard(add, *[[(T.B_CHANNEL_DROP.format(title=title[:30]), f'c:drop:{chat}', RED)] for chat, title, _ in rows],
+                      [(T.B_BACK, 'go:home')])
+    return T.CHANNELS.format(names=names, link=link, count=await db(store.visitors, uid, default=0)), InlineKeyboardMarkup(
+        [[copy_key(T.B_CHANNEL_COPY, link)], *markup.inline_keyboard])
+
+
+async def channel_change(bot, change):
+    """البوت بقى مشرف في قناة، أو اتشال منها. اللي ضافه هو صاحب الإضافة."""
+    chat, uid, now = change.chat, change.from_user.id, change.new_chat_member
+    title = html.escape(chat.title or '')
+    if f'@{chat.username or ""}'.lower() == T.CHANNEL.lower():      # قناة البوت نفسه ليها زرارها في لوحة التحكم
+        return
+    saved_row = await db(store.channel, chat.id)
+    if now.status != 'administrator':
+        if saved_row:
+            await db(store.drop_channel, chat.id)
+            await tell(bot, saved_row[1], T.CHANNEL_LOST.format(title=title))
+        return
+    if saved_row:
+        if saved_row[1] != uid:
+            await tell(bot, uid, T.CHANNEL_OTHER.format(title=title))
+        return
+    if len(await db(store.channels, uid, default=[])) >= T.MAX_CHANNELS:
+        await tell(bot, uid, T.CHANNEL_FULL.format(limit=T.MAX_CHANNELS))
+        return
+    try:
+        if (await bot.get_chat_member(chat.id, uid)).status not in ADMINS:
+            return
+        link = f'https://t.me/{chat.username}' if chat.username else (await bot.create_chat_invite_link(chat.id, name='AR Box')).invite_link
+    except TelegramError as error:
+        log.warning("إضافة قناة: %s", error)
+        await tell(bot, uid, T.CHANNEL_FAILED.format(title=title))
+        return
+    if await db(store.add_channel, chat.id, uid, (chat.title or '')[:80], link, default=False):
+        await tell(bot, uid, T.CHANNEL_ADDED.format(title=title), home_key([(T.B_CHANNELS, 'go:channels', GREEN)]))
+        await save_backup(bot)
+
+
+async def on_channel(update: Update, context: Context):
+    query = update.callback_query
+    uid = query.from_user.id
+    await query.answer()
+    page, _, value = query.data[2:].partition(':')
+    row = await db(store.channel, int(value)) if re.fullmatch(r'-?\d+', value) else None
+    if row and row[1] == uid and page == 'drop':
+        await edit(query.message, *channel_ask(row[2], f'c:yes:{value}', 'go:channels'))
+        return
+    if row and row[1] == uid and page == 'yes':
+        await db(store.drop_channel, row[0])
+    await edit(query.message, *await channels_screen(uid))
+
+
+async def all_channels_screen(page=0):
+    """للمالك: كل القنوات اللي المستخدمين ضافوها."""
+    count, start, rows = await db(store.all_channels, max(0, page) * PAGE, PAGE, default=(0, 0, []))
+    return T.ALL_CHANNELS.format(count=count), keyboard(
+        *[[(title[:30] or '-', link, BLUE), ('🗑', f'o:chdrop:{chat}', RED)] for chat, _, title, link in rows],
+        turn_keys(start // PAGE, count, PAGE, 'o:channels:{}'), [(T.B_BACK, 'o:home')])
 
 
 # ---------- الإيميلات ----------
@@ -2818,7 +2936,7 @@ def build():
     files = filters.AUDIO | filters.VOICE | filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.VIDEO_NOTE | filters.Document.ALL
     app.add_handler(MessageHandler(new & private & files & ~filters.CaptionRegex(r'https?://'), on_media))
     app.add_handler(MessageHandler(new & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_text))
-    for pattern, handler in ((r'^d:[hmlac]:', on_download), (r'^(a:|v:(tools|back)$)', on_under_video), (r'^v:', on_vault), (r'^r:', on_reset), (r'^i:', on_invite), (r'^e:', on_email), (r'^[ts]:', on_tool),
+    for pattern, handler in ((r'^d:[hmlac]:', on_download), (r'^(a:|v:(tools|back)$)', on_under_video), (r'^v:', on_vault), (r'^r:', on_reset), (r'^i:', on_invite), (r'^e:', on_email), (r'^c:', on_channel), (r'^[ts]:', on_tool),
                              (r'^p:', on_photo_tool), (r'^f:', on_doc), (r'^go:', on_go), (r'^o:', on_admin), (r'', on_old)):
         app.add_handler(CallbackQueryHandler(handler, pattern=pattern))
     app.add_error_handler(on_error)
